@@ -13,7 +13,11 @@ pub const Html = struct {
         try h.inner.open(tag, attrs);
     }
 
-    pub fn close(h: Html, tag: zigweb.Html.Tag) void {
+    pub fn leaf(h: Html, comptime tag: zigweb.Html.Tag, attrs: tag.Attrs()) !void {
+        try h.inner.leaf(tag, attrs);
+    }
+
+    pub fn close(h: Html, comptime tag: zigweb.Html.Tag) void {
         h.inner.close(tag);
     }
 
@@ -65,8 +69,8 @@ fn renderChrome(
         try h.open(.head, .{});
         defer h.close(.head);
 
-        try h.open(.meta, .{ .charset = "utf-8" });
-        try h.open(.meta, .{ .name = "viewport", .content = "width=device-width, initial-scale=1" });
+        try h.leaf(.meta, .{ .charset = "utf-8" });
+        try h.leaf(.meta, .{ .name = "viewport", .content = "width=device-width, initial-scale=1" });
 
         {
             try h.open(.title, .{});
@@ -74,7 +78,7 @@ fn renderChrome(
             try h.text("ZigWeb Demo");
         }
 
-        try h.open(.link, .{ .rel = "stylesheet", .href = "/style.css" });
+        try h.leaf(.link, .{ .rel = "stylesheet", .href = "/style.css" });
     }
 
     {

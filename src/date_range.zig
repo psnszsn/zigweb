@@ -121,13 +121,13 @@ pub fn renderDropdown(h: *Html, cfg: Dropdown) !void {
             try h.open(.label, .{ .style = "display: flex; flex-direction: column; gap: 2px; font-size: 0.85em;" });
             defer h.close(.label);
             try h.text(cfg.from_label);
-            try h.open(.input, .{ .type = "date", .name = cfg.from_name, .value = cfg.from });
+            try h.leaf(.input, .{ .type = "date", .name = cfg.from_name, .value = cfg.from });
         }
         {
             try h.open(.label, .{ .style = "display: flex; flex-direction: column; gap: 2px; font-size: 0.85em;" });
             defer h.close(.label);
             try h.text(cfg.to_label);
-            try h.open(.input, .{ .type = "date", .name = cfg.to_name, .value = cfg.to });
+            try h.leaf(.input, .{ .type = "date", .name = cfg.to_name, .value = cfg.to });
         }
         {
             try h.open(.button, .{ .class = "btn btn-primary", .type = "submit" });
