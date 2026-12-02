@@ -2,6 +2,7 @@ const Html = @This();
 const std = @import("std");
 const Writer = std.Io.Writer;
 const generated_attrs = @import("generated_attrs.zig");
+const svg_attrs = @import("svg_attrs.zig");
 
 writer: *Writer,
 scratch: [4096]u8 = undefined,
@@ -92,36 +93,81 @@ pub const Tag = enum {
     picture,
     source,
     canvas,
+    // SVG, for inline icons. Its `title` is left out: it would clash
+    // with HTML's.
+    svg,
+    g,
+    defs,
+    symbol,
+    path,
+    circle,
+    ellipse,
+    rect,
+    line,
+    polyline,
+    polygon,
+    use,
 
     pub fn str(self: Tag) []const u8 {
         return @tagName(self);
     }
 
-    pub fn isVoid(self: Tag) bool {
+    pub const Kind = enum {
+        /// Has content and an end tag: `open`, then `close`.
+        normal,
+        /// HTML void element, written whole by `leaf` as `<tag …>`.
+        void,
+        /// SVG element without content, written whole by `leaf` as
+        /// `<tag …/>`. In SVG no element is void: without the `/>` it
+        /// stays open and swallows the next sibling.
+        self_closing,
+    };
+
+    pub fn kind(self: Tag) Kind {
         return switch (self) {
-            .input, .br, .hr, .meta, .link, .img, .source => true,
-            else => false,
+            .input, .br, .hr, .meta, .link, .img, .source => .void,
+            .path, .circle, .ellipse, .rect, .line, .polyline, .polygon, .use => .self_closing,
+            else => .normal,
         };
     }
 
     pub fn Attrs(comptime tag: Tag) type {
+        if (@hasDecl(svg_attrs, @tagName(tag))) return @field(svg_attrs, @tagName(tag));
         return @field(generated_attrs, @tagName(tag));
     }
 };
 
 // -- Element API --
 
+/// Start an element with content. Every `open` has exactly one `close`;
+/// an element without one goes through `leaf`.
 pub fn open(h: *Html, comptime tag: Tag, attrs: tag.Attrs()) !void {
+    if (comptime tag.kind() != .normal)
+        @compileError("Html.open(." ++ @tagName(tag) ++ "): <" ++ @tagName(tag) ++ "> has no end tag; use h.leaf");
     try h.writer.print("<{s}", .{tag.str()});
     try writeAttrs(h.writer, attrs);
     try h.writer.writeAll(">");
     h.scratch_used = 0;
 }
 
+/// Write a whole element that has no content and no `close`: an HTML
+/// void element (`<input …>`) or an SVG shape (`<path …/>`).
+pub fn leaf(h: *Html, comptime tag: Tag, attrs: tag.Attrs()) !void {
+    const end = comptime switch (tag.kind()) {
+        .normal => @compileError("Html.leaf(." ++ @tagName(tag) ++ "): <" ++ @tagName(tag) ++ "> has content; use h.open and h.close"),
+        .void => ">",
+        .self_closing => "/>",
+    };
+    try h.writer.print("<{s}", .{tag.str()});
+    try writeAttrs(h.writer, attrs);
+    try h.writer.writeAll(end);
+    h.scratch_used = 0;
+}
+
 /// Format into an internal scratch buffer and return a slice into
-/// it. The slice stays valid until the next `h.open(...)` call,
-/// which resets the buffer. Intended for computing strings to pass
-/// as `h.open` attribute values.
+/// it. The slice stays valid until the next `h.open(...)` or
+/// `h.leaf(...)` call, which resets the buffer. Intended for computing
+/// strings to pass as attribute values.
 pub fn fmt(h: *Html, comptime f: []const u8, args: anytype) ![]const u8 {
     const s = try std.fmt.bufPrint(h.scratch[h.scratch_used..], f, args);
     h.scratch_used += s.len;
@@ -206,8 +252,9 @@ fn writeOnAttrs(w: *Writer, on: generated_attrs.On) !void {
     }
 }
 
-pub fn close(h: *Html, tag: Tag) void {
-    if (tag.isVoid()) return;
+pub fn close(h: *Html, comptime tag: Tag) void {
+    if (comptime tag.kind() != .normal)
+        @compileError("Html.close(." ++ @tagName(tag) ++ "): <" ++ @tagName(tag) ++ "> has no end tag; h.leaf wrote it whole");
     h.writer.print("</{s}>", .{tag.str()}) catch |err| {
         std.log.err("Html.close({s}): {}", .{ tag.str(), err });
     };
@@ -308,8 +355,7 @@ test "open and close the added tags" {
     h.close(.option);
     h.close(.datalist);
     try h.open(.picture, .{});
-    try h.open(.source, .{ .srcset = "a.webp", .type = "image/webp" });
-    h.close(.source);
+    try h.leaf(.source, .{ .srcset = "a.webp", .type = "image/webp" });
     h.close(.picture);
     try h.open(.dialog, .{ .open = true });
     h.close(.dialog);
@@ -318,6 +364,60 @@ test "open and close the added tags" {
             "<datalist id=\"sizes\"><option value=\"42\"></option></datalist>" ++
             "<picture><source type=\"image/webp\" srcset=\"a.webp\"></picture>" ++
             "<dialog open></dialog>",
+        out.buffered(),
+    );
+}
+
+test "leaf ends an SVG shape with /> and an HTML void element with >" {
+    var buf: [256]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    var h: Html = .{ .writer = &out };
+    try h.leaf(.input, .{ .type = "checkbox", .checked = true });
+    try h.leaf(.br, .{});
+    try h.leaf(.path, .{ .d = "M0 0" });
+    try h.leaf(.use, .{ .href = "#i" });
+    try std.testing.expectEqualStrings(
+        "<input type=\"checkbox\" checked><br>" ++
+            "<path d=\"M0 0\"/><use href=\"#i\"/>",
+        out.buffered(),
+    );
+}
+
+test "inline SVG icon with self-closing shapes" {
+    var buf: [512]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    var h: Html = .{ .writer = &out };
+    try h.open(.svg, .{
+        .class = "icon",
+        .width = "18",
+        .height = "18",
+        .viewBox = "0 0 24 24",
+        .fill = "none",
+        .stroke = "currentColor",
+        .@"stroke-width" = "1.5",
+        .@"stroke-linecap" = "round",
+        .@"stroke-linejoin" = "round",
+        .aria = .{ .hidden = "true" },
+    });
+    try h.open(.g, .{ .transform = "translate(1 1)" });
+    try h.leaf(.circle, .{ .cx = "11", .cy = "11", .r = "7" });
+    try h.leaf(.path, .{ .d = "m20 20-4-4", .@"fill-rule" = "evenodd" });
+    try h.leaf(.rect, .{ .x = "1", .y = "2", .width = "3", .height = "4", .rx = "1" });
+    try h.leaf(.line, .{ .x1 = "0", .y1 = "0", .x2 = "5", .y2 = "5" });
+    try h.leaf(.polyline, .{ .points = "0,0 1,1" });
+    h.close(.g);
+    h.close(.svg);
+    try std.testing.expectEqualStrings(
+        "<svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" class=\"icon\" fill=\"none\"" ++
+            " stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\"" ++
+            " stroke-linejoin=\"round\" aria-hidden=\"true\">" ++
+            "<g transform=\"translate(1 1)\">" ++
+            "<circle cx=\"11\" cy=\"11\" r=\"7\"/>" ++
+            "<path d=\"m20 20-4-4\" fill-rule=\"evenodd\"/>" ++
+            "<rect x=\"1\" y=\"2\" width=\"3\" height=\"4\" rx=\"1\"/>" ++
+            "<line x1=\"0\" y1=\"0\" x2=\"5\" y2=\"5\"/>" ++
+            "<polyline points=\"0,0 1,1\"/>" ++
+            "</g></svg>",
         out.buffered(),
     );
 }

@@ -841,7 +841,7 @@ fn renderSearchPill(
     });
     defer h.close(.form);
 
-    try h.open(.input, .{
+    try h.leaf(.input, .{
         .type = "search",
         .name = f.key,
         .value = v.search orelse "",
@@ -1080,7 +1080,7 @@ fn renderPillPopover(
             });
             defer h.close(.form);
 
-            try h.open(.input, .{
+            try h.leaf(.input, .{
                 .id = try h.fmt("filter-input-{s}-{s}", .{ hash_target[1..], f.key }),
                 .hx = .{ .preserve = "true" },
                 .type = "search",
@@ -1136,12 +1136,12 @@ fn renderPillPopover(
             {
                 try h.open(.div, .{ .style = "display: flex; gap: 0.5rem; align-items: end;" });
                 defer h.close(.div);
-                try h.open(.input, .{
+                try h.leaf(.input, .{
                     .type = "date",
                     .name = try h.fmt("{s}_from", .{f.key}),
                     .value = v.date_range.from orelse "",
                 });
-                try h.open(.input, .{
+                try h.leaf(.input, .{
                     .type = "date",
                     .name = try h.fmt("{s}_to", .{f.key}),
                     .value = v.date_range.to orelse "",
@@ -1157,8 +1157,8 @@ fn renderPillPopover(
 }
 
 fn renderHiddenPagination(h: *Html, size: usize) !void {
-    try h.open(.input, .{ .type = "hidden", .name = "page", .value = "1" });
-    try h.open(.input, .{ .type = "hidden", .name = "size", .value = try h.fmt("{d}", .{size}) });
+    try h.leaf(.input, .{ .type = "hidden", .name = "page", .value = "1" });
+    try h.leaf(.input, .{ .type = "hidden", .name = "size", .value = try h.fmt("{d}", .{size}) });
 }
 
 fn renderHiddenFilterInputs(
@@ -1171,24 +1171,24 @@ fn renderHiddenFilterInputs(
         if (std.mem.eql(u8, f.key, exclude_key)) continue;
         switch (f.kind) {
             .choice => if (v.choice) |s| if (s.len > 0) {
-                try h.open(.input, .{ .type = "hidden", .name = f.key, .value = s });
+                try h.leaf(.input, .{ .type = "hidden", .name = f.key, .value = s });
             },
             .text_dropdown => if (v.text_dropdown) |s| if (s.len > 0) {
-                try h.open(.input, .{ .type = "hidden", .name = f.key, .value = s });
+                try h.leaf(.input, .{ .type = "hidden", .name = f.key, .value = s });
             },
             .search => if (v.search) |s| if (s.len > 0) {
-                try h.open(.input, .{ .type = "hidden", .name = f.key, .value = s });
+                try h.leaf(.input, .{ .type = "hidden", .name = f.key, .value = s });
             },
             .date_range => {
                 if (v.date_range.from) |s| if (s.len > 0) {
-                    try h.open(.input, .{
+                    try h.leaf(.input, .{
                         .type = "hidden",
                         .name = try h.fmt("{s}_from", .{f.key}),
                         .value = s,
                     });
                 };
                 if (v.date_range.to) |s| if (s.len > 0) {
-                    try h.open(.input, .{
+                    try h.leaf(.input, .{
                         .type = "hidden",
                         .name = try h.fmt("{s}_to", .{f.key}),
                         .value = s,
