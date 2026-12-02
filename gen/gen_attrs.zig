@@ -58,6 +58,18 @@ pub fn main(init: std.process.Init) void {
     ) catch return;
 
     stdout.writeAll(
+        \\/// A custom data attribute, written `data-<name>="<value>"`. `name` is
+        \\/// the attribute name after `data-`, as written in markup
+        \\/// (`max-pairs`, which the DOM's `dataset` exposes as `maxPairs`):
+        \\/// at least one character, no ASCII uppercase, and XML-compatible (no
+        \\/// `:`), which is stricter than HTML; `Html` checks it. `value` is
+        \\/// escaped like any attribute.
+        \\pub const Data = struct { name: []const u8, value: []const u8 };
+        \\
+        \\
+    ) catch return;
+
+    stdout.writeAll(
         \\/// Opt-in inheritance (htmx 4 made inheritance explicit). A true field flips
         \\/// the matching `Hx` attribute's serialization from `hx-x` to `hx-x:inherited`.
         \\
@@ -108,6 +120,10 @@ pub fn main(init: std.process.Init) void {
             for (list) |named| {
                 if (std.mem.startsWith(u8, named.name, aria_prefix)) continue;
                 if (std.mem.startsWith(u8, named.name, on_prefix)) continue;
+                // `data` is the custom data attributes' field; an element
+                // attribute of that name (`<object data>`) would need another.
+                if (std.mem.eql(u8, named.name, "data"))
+                    std.debug.panic("<{s}> has a `data` attribute; it clashes with the custom data attributes field", .{tag});
                 const is_bool = named.model.rule == .bool;
                 const type_name: []const u8 = if (is_bool) "?bool" else "?[]const u8";
                 stdout.print("    {f}: {s} = null,\n", .{ std.zig.fmtIdP(named.name), type_name }) catch return;
@@ -117,6 +133,7 @@ pub fn main(init: std.process.Init) void {
         stdout.writeAll("    aria: Aria = .{},\n") catch return;
         stdout.writeAll("    hx: Hx = .{},\n") catch return;
         stdout.writeAll("    on: On = .{},\n") catch return;
+        stdout.writeAll("    data: []const Data = &.{},\n") catch return;
 
         stdout.writeAll("};\n") catch return;
     }
