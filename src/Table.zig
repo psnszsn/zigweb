@@ -695,7 +695,7 @@ fn renderExportPill(h: *Html, base_path: []const u8) !void {
     try h.open(.a, .{
         .class = "filter-pill export-pill",
         .href = try h.fmt("{s}?export=csv", .{base_path}),
-        .@"download" = "",
+        .download = "",
         .title = "Export all data (ignores filters)",
         .aria = .{ .label = "Export CSV" },
     });
@@ -1477,7 +1477,6 @@ test "buildUrlFromSpec: set_date_range override" {
         buildUrlFromSpec(&buf, "/x", spec, values, 3, 50, .{ .set_date_range = .{ .key = "created_at", .from = "", .to = "" } }),
     );
 }
-
 
 const std = @import("std");
 const zqlite = @import("zqlite");

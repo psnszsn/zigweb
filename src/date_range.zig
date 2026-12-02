@@ -26,11 +26,11 @@ pub fn presets(allocator: std.mem.Allocator, now_inst: zeit.Instant) ![7]Preset 
 
     const t = now_inst.time();
     const y = t.year;
-    const mo: u32 = @intFromEnum(t.month);
+    const mo: u32 = @backingInt(t.month);
 
     const lm_y: i32 = if (mo == 1) y - 1 else y;
     const lm_m: u32 = if (mo == 1) 12 else mo - 1;
-    const lm_last: u32 = @as(zeit.Month, @enumFromInt(lm_m)).lastDay(lm_y);
+    const lm_last: u32 = @as(zeit.Month, @fromBackingInt(@intCast(lm_m))).lastDay(lm_y);
 
     const today_days = zeit.daysFromCivil(.{ .year = y, .month = t.month, .day = t.day });
     const today_str = try fmtDate(allocator, y, mo, t.day);
@@ -42,8 +42,8 @@ pub fn presets(allocator: std.mem.Allocator, now_inst: zeit.Instant) ![7]Preset 
         .{ .label = "Last month", .from = try fmtDate(allocator, lm_y, lm_m, 1), .to = try fmtDate(allocator, lm_y, lm_m, lm_last) },
         .{ .label = "This year", .from = try fmtDate(allocator, y, 1, 1) },
         .{ .label = "Last year", .from = try fmtDate(allocator, y - 1, 1, 1), .to = try fmtDate(allocator, y - 1, 12, 31) },
-        .{ .label = "Last 30 days", .from = try fmtDate(allocator, d30.year, @intFromEnum(d30.month), d30.day), .to = today_str },
-        .{ .label = "Last 90 days", .from = try fmtDate(allocator, d90.year, @intFromEnum(d90.month), d90.day), .to = today_str },
+        .{ .label = "Last 30 days", .from = try fmtDate(allocator, d30.year, @backingInt(d30.month), d30.day), .to = today_str },
+        .{ .label = "Last 90 days", .from = try fmtDate(allocator, d90.year, @backingInt(d90.month), d90.day), .to = today_str },
         .{ .label = "All" },
     };
 }
@@ -162,4 +162,3 @@ test presets {
     try std.testing.expectEqualStrings("", p[6].from);
     try std.testing.expectEqualStrings("", p[6].to);
 }
-

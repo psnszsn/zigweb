@@ -4,10 +4,10 @@ const Ast = superhtml.Ast;
 const Attribute = superhtml.Attribute;
 
 const htmx_fields: []const []const u8 = &.{
-    "get",     "post",    "put",      "delete",      "patch",
-    "trigger", "target",  "swap",     "swap_oob",    "include",
-    "select",  "confirm", "push_url", "replace_url", "vals",
-    "sync",    "boost",   "disable",  "preserve",    "encoding",
+    "get",       "post",    "put",      "delete",      "patch",
+    "trigger",   "target",  "swap",     "swap_oob",    "include",
+    "select",    "confirm", "push_url", "replace_url", "vals",
+    "sync",      "boost",   "disable",  "preserve",    "encoding",
     "indicator",
 };
 
@@ -80,13 +80,16 @@ pub fn main(init: std.process.Init) void {
     stdout.writeAll("pub const On = struct {\n") catch return;
     for (Attribute.global.list) |named| {
         if (!std.mem.startsWith(u8, named.name, on_prefix)) continue;
-        stdout.print("    @\"{s}\": ?[]const u8 = null,\n", .{named.name[on_prefix.len..]}) catch return;
+        stdout.print("    {f}: ?[]const u8 = null,\n", .{std.zig.fmtIdP(named.name[on_prefix.len..])}) catch return;
     }
-    stdout.writeAll("};\n\n") catch return;
+    stdout.writeAll("};\n") catch return;
 
+    // Each tag struct is preceded, not followed, by a blank line, so the
+    // file ends without one (zig fmt).
     for (tags) |tag| {
+        stdout.writeAll("\n") catch return;
         const kind = std.meta.stringToEnum(Ast.Kind, tag) orelse {
-            stdout.print("pub const {s} = struct {{}};\n\n", .{tag}) catch return;
+            stdout.print("pub const {s} = struct {{}};\n", .{tag}) catch return;
             continue;
         };
 
@@ -101,7 +104,7 @@ pub fn main(init: std.process.Init) void {
                 if (std.mem.startsWith(u8, named.name, on_prefix)) continue;
                 const is_bool = named.model.rule == .bool;
                 const type_name: []const u8 = if (is_bool) "?bool" else "?[]const u8";
-                stdout.print("    @\"{s}\": {s} = null,\n", .{ named.name, type_name }) catch return;
+                stdout.print("    {f}: {s} = null,\n", .{ std.zig.fmtIdP(named.name), type_name }) catch return;
             }
         }
 
@@ -109,7 +112,7 @@ pub fn main(init: std.process.Init) void {
         stdout.writeAll("    hx: Hx = .{},\n") catch return;
         stdout.writeAll("    on: On = .{},\n") catch return;
 
-        stdout.writeAll("};\n\n") catch return;
+        stdout.writeAll("};\n") catch return;
     }
     w.flush() catch return;
 }

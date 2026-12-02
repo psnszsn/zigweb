@@ -40,13 +40,13 @@ pub const FormIterator = struct {
 
             const idx = std.mem.indexOfAny(u8, tail, "+%") orelse tail.len;
             if (idx > 0) {
-                const n = @min(idx, @intFromEnum(limit));
+                const n = @min(idx, @backingInt(limit));
                 try w.writeAll(tail[0..n]);
                 p.read_pos += n;
                 return n;
             }
 
-            if (@intFromEnum(limit) == 0) return 0;
+            if (@backingInt(limit) == 0) return 0;
             const decoded: u8, const consumed: usize = decodeByte(tail);
             try w.writeByte(decoded);
             p.read_pos += consumed;

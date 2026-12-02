@@ -720,7 +720,7 @@ fn parseCoseKey(data: []const u8) !EcdsaP256Sha256.PublicKey {
     for (0..n_items) |_| {
         var key_int: i64 = 0;
         if (cbor.matchInt(i64, &iter, &key_int) catch return error.InvalidCoseKey) {
-            const key: CoseKey = @enumFromInt(key_int);
+            const key: CoseKey = @fromBackingInt(@intCast(key_int));
             switch (key) {
                 .kty => kty = readIntEnum(CoseKty, &iter) orelse return error.InvalidCoseKey,
                 .alg => alg = readIntEnum(CoseAlg, &iter) orelse return error.InvalidCoseKey,
@@ -749,7 +749,7 @@ fn parseCoseKey(data: []const u8) !EcdsaP256Sha256.PublicKey {
 fn readIntEnum(comptime E: type, iter: *[]const u8) ?E {
     var val: i64 = 0;
     if (cbor.matchInt(i64, iter, &val) catch return null) {
-        return @enumFromInt(val);
+        return @fromBackingInt(@intCast(val));
     }
     return null;
 }
