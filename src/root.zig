@@ -15,6 +15,7 @@ pub const cbor = @import("cbor");
 test {
     _ = Database.debug_checks;
     _ = Auth;
+    _ = Html;
     _ = Table;
     _ = query_parse;
     _ = date_range;

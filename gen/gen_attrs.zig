@@ -22,14 +22,20 @@ const aria_prefix = "aria-";
 const on_prefix = "on";
 
 const tags: []const []const u8 = &.{
-    "html",    "head",   "title",   "meta",    "link",   "body",
-    "div",     "span",   "p",       "a",       "button", "input",
-    "br",      "hr",     "ul",      "ol",      "li",     "h1",
-    "h2",      "h3",     "section", "nav",     "header", "footer",
-    "main",    "form",   "label",   "table",   "tr",     "td",
-    "th",      "thead",  "tbody",   "script",  "img",    "textarea",
-    "select",  "option", "time",    "article", "small",  "details",
-    "summary",
+    "html",       "head",     "title",    "meta",     "link",       "body",
+    "div",        "span",     "p",        "a",        "button",     "input",
+    "br",         "hr",       "ul",       "ol",       "li",         "h1",
+    "h2",         "h3",       "section",  "nav",      "header",     "footer",
+    "main",       "form",     "label",    "table",    "tr",         "td",
+    "th",         "thead",    "tbody",    "script",   "img",        "textarea",
+    "select",     "option",   "time",     "article",  "small",      "details",
+    "summary",    "strong",   "em",       "b",        "i",          "u",
+    "s",          "code",     "pre",      "kbd",      "mark",       "abbr",
+    "sup",        "sub",      "dl",       "dt",       "dd",         "h4",
+    "blockquote", "address",  "aside",    "figure",   "figcaption", "fieldset",
+    "legend",     "datalist", "optgroup", "output",   "progress",   "meter",
+    "caption",    "tfoot",    "style",    "noscript", "template",   "dialog",
+    "iframe",     "picture",  "source",   "canvas",
 };
 
 pub fn main(init: std.process.Init) void {
