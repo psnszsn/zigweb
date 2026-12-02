@@ -53,6 +53,45 @@ pub const Tag = enum {
     small,
     details,
     summary,
+    strong,
+    em,
+    b,
+    i,
+    u,
+    s,
+    code,
+    pre,
+    kbd,
+    mark,
+    abbr,
+    sup,
+    sub,
+    dl,
+    dt,
+    dd,
+    h4,
+    blockquote,
+    address,
+    aside,
+    figure,
+    figcaption,
+    fieldset,
+    legend,
+    datalist,
+    optgroup,
+    output,
+    progress,
+    meter,
+    caption,
+    tfoot,
+    style,
+    noscript,
+    template,
+    dialog,
+    iframe,
+    picture,
+    source,
+    canvas,
 
     pub fn str(self: Tag) []const u8 {
         return @tagName(self);
@@ -60,7 +99,7 @@ pub const Tag = enum {
 
     pub fn isVoid(self: Tag) bool {
         return switch (self) {
-            .input, .br, .hr, .meta, .link, .img => true,
+            .input, .br, .hr, .meta, .link, .img, .source => true,
             else => false,
         };
     }
@@ -174,6 +213,9 @@ pub fn close(h: *Html, tag: Tag) void {
     };
 }
 
+/// Escaped element content. The content of `script` and `style` is raw
+/// text the browser does not unescape (`>` would arrive as `&gt;`), so
+/// write it with `raw`.
 pub fn text(h: *Html, s: []const u8) !void {
     try escapeText(h.writer, s);
 }
@@ -182,7 +224,8 @@ pub fn raw(h: *Html, s: []const u8) !void {
     try h.writer.writeAll(s);
 }
 
-/// Format with HTML escaping (no intermediate buffer).
+/// Format with HTML escaping (no intermediate buffer). Escapes like
+/// `text`, so not for script or style content either.
 pub fn print(h: *Html, comptime f: []const u8, args: anytype) !void {
     var esc: EscapingWriter = .{ .out = h.writer };
     try esc.writer.print(f, args);
@@ -234,4 +277,47 @@ fn escapeAttr(w: *Writer, s: []const u8) !void {
             else => try w.writeByte(c),
         }
     }
+}
+
+// gen_attrs emits an empty struct for a tag superhtml does not know, so
+// a misspelled tag name would surface only as a "no field" error at a
+// call site. Every known tag carries the global `class`.
+test "every tag has generated attrs" {
+    inline for (@typeInfo(Tag).@"enum".field_names) |name| {
+        const tag = @field(Tag, name);
+        try std.testing.expect(@hasField(tag.Attrs(), "class"));
+    }
+}
+
+test "open and close the added tags" {
+    var buf: [256]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    var h: Html = .{ .writer = &out };
+    try h.open(.dl, .{ .class = "kv" });
+    try h.open(.dt, .{});
+    try h.text("AWB");
+    h.close(.dt);
+    try h.open(.dd, .{});
+    try h.open(.strong, .{ .id = "awb" });
+    try h.text("123");
+    h.close(.strong);
+    h.close(.dd);
+    h.close(.dl);
+    try h.open(.datalist, .{ .id = "sizes" });
+    try h.open(.option, .{ .value = "42" });
+    h.close(.option);
+    h.close(.datalist);
+    try h.open(.picture, .{});
+    try h.open(.source, .{ .srcset = "a.webp", .type = "image/webp" });
+    h.close(.source);
+    h.close(.picture);
+    try h.open(.dialog, .{ .open = true });
+    h.close(.dialog);
+    try std.testing.expectEqualStrings(
+        "<dl class=\"kv\"><dt>AWB</dt><dd><strong id=\"awb\">123</strong></dd></dl>" ++
+            "<datalist id=\"sizes\"><option value=\"42\"></option></datalist>" ++
+            "<picture><source type=\"image/webp\" srcset=\"a.webp\"></picture>" ++
+            "<dialog open></dialog>",
+        out.buffered(),
+    );
 }
