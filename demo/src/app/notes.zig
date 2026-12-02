@@ -116,7 +116,7 @@ fn notesValueCell(row: NotesQuery.Row, field: std.meta.FieldEnum(NotesQuery.Cols
             const epoch = std.time.epoch.EpochSeconds{ .secs = @intCast(ts) };
             const ymd = epoch.getEpochDay().calculateYearDay();
             const md = ymd.calculateMonthDay();
-            try w.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ ymd.year, @intFromEnum(md.month), md.day_index + 1 });
+            try w.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ ymd.year, @backingInt(md.month), md.day_index + 1 });
         },
         .id => try w.print("{d}", .{row.get(.id)}),
     }
@@ -136,7 +136,7 @@ fn renderNotesCell(row: NotesQuery.Row, field: std.meta.FieldEnum(NotesQuery.Col
             const epoch = std.time.epoch.EpochSeconds{ .secs = @intCast(ts) };
             const ymd = epoch.getEpochDay().calculateYearDay();
             const md = ymd.calculateMonthDay();
-            try h.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ ymd.year, @intFromEnum(md.month), md.day_index + 1 });
+            try h.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ ymd.year, @backingInt(md.month), md.day_index + 1 });
         },
         .id => {
             const id = row.get(.id);

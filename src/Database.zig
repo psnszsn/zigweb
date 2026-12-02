@@ -231,7 +231,7 @@ pub fn Query(sql_query: [:0]const u8, config: QueryConfig) type {
 
             const C = ColType(col);
             if (C == void) @compileError("unsupported");
-            return r.coerce(C, @intFromEnum(col));
+            return r.coerce(C, @backingInt(col));
         }
 
         pub fn run(
@@ -392,11 +392,11 @@ pub fn Query(sql_query: [:0]const u8, config: QueryConfig) type {
 
         fn bindValue(comptime T: type, stmt: zqlite.Stmt, db: Database, value: T, index: usize) void {
             switch (@typeInfo(T)) {
-                .@"enum" => stmt.bindValue(@intFromEnum(value), index) catch db.fatal(@src()),
+                .@"enum" => stmt.bindValue(@backingInt(value), index) catch db.fatal(@src()),
                 .optional => |opt| switch (@typeInfo(opt.child)) {
                     .@"enum" => {
                         if (value) |v| {
-                            stmt.bindValue(@intFromEnum(v), index) catch db.fatal(@src());
+                            stmt.bindValue(@backingInt(v), index) catch db.fatal(@src());
                         } else {
                             stmt.bindValue(null, index) catch db.fatal(@src());
                         }
@@ -453,7 +453,7 @@ pub fn Rows(config: QueryConfig) type {
                 if (C == void) {
                     @compileError("column doesn't specify type, use .getAs()");
                 }
-                return r.coerce(C, @intFromEnum(col));
+                return r.coerce(C, @backingInt(col));
             }
 
             pub fn getAs(r: Row, T: type, comptime col: std.meta.FieldEnum(config.cols)) T {
@@ -461,15 +461,15 @@ pub fn Rows(config: QueryConfig) type {
                 if (C != void) {
                     @compileError("column has a specified type, use .get()");
                 }
-                return r.coerce(T, @intFromEnum(col));
+                return r.coerce(T, @backingInt(col));
             }
 
             pub fn textNoDupe(r: Row, col: std.meta.FieldEnum(config.cols)) []const u8 {
-                return r.row.text(@intFromEnum(col));
+                return r.row.text(@backingInt(col));
             }
 
             pub fn text(r: Row, allocator: std.mem.Allocator, col: std.meta.FieldEnum(config.cols)) ![]u8 {
-                return allocator.dupe(u8, r.row.text(@intFromEnum(col)));
+                return allocator.dupe(u8, r.row.text(@backingInt(col)));
             }
 
             fn coerce(r: Row, T: type, idx: usize) T {
@@ -477,7 +477,7 @@ pub fn Rows(config: QueryConfig) type {
                     .int => @intCast(r.row.int(idx)),
                     .float => @floatCast(r.row.float(idx)),
                     .bool => r.row.boolean(idx),
-                    .@"enum" => @enumFromInt(r.row.int(idx)),
+                    .@"enum" => @fromBackingInt(@intCast(r.row.int(idx))),
                     .optional => |opt| r.coerceOptional(opt.child, idx),
                     .pointer => switch (T) {
                         []u8, []const u8 => @compileError("use textNoDupe()"),
@@ -500,7 +500,7 @@ pub fn Rows(config: QueryConfig) type {
                     .bool => return r.row.nullableBoolean(idx),
                     .@"enum" => {
                         const value = r.row.nullableInt(idx) orelse return null;
-                        return @enumFromInt(value);
+                        return @fromBackingInt(@intCast(value));
                     },
                     else => @compileError("type ?" ++ @typeName(Child) ++ " not supported"),
                 };
