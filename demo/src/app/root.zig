@@ -25,10 +25,6 @@ pub const Html = struct {
         try h.inner.text(s);
     }
 
-    pub fn raw(h: Html, s: []const u8) !void {
-        try h.inner.raw(s);
-    }
-
     pub fn print(h: Html, comptime fmt: []const u8, args: anytype) !void {
         try h.inner.print(fmt, args);
     }
@@ -61,7 +57,7 @@ fn renderChrome(
 ) !void {
     const h: Html = .{ .inner = inner, .app = app, .io = io, .session = session };
 
-    try h.raw("<!DOCTYPE html>");
+    try h.inner.doctype();
     try h.open(.html, .{ .lang = "en" });
     defer h.close(.html);
 

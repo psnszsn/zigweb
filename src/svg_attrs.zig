@@ -7,6 +7,7 @@
 //! on the wire (`viewBox`, `@"stroke-width"`).
 
 const Aria = @import("generated_attrs.zig").Aria;
+const Data = @import("generated_attrs.zig").Data;
 
 pub const svg = struct {
     viewBox: ?[]const u8 = null,
@@ -25,6 +26,7 @@ pub const svg = struct {
     @"stroke-linecap": ?[]const u8 = null,
     @"stroke-linejoin": ?[]const u8 = null,
     aria: Aria = .{},
+    data: []const Data = &.{},
 };
 
 pub const g = struct {
@@ -40,6 +42,7 @@ pub const g = struct {
     @"stroke-linecap": ?[]const u8 = null,
     @"stroke-linejoin": ?[]const u8 = null,
     aria: Aria = .{},
+    data: []const Data = &.{},
 };
 
 pub const defs = struct {
@@ -55,6 +58,7 @@ pub const defs = struct {
     @"stroke-linecap": ?[]const u8 = null,
     @"stroke-linejoin": ?[]const u8 = null,
     aria: Aria = .{},
+    data: []const Data = &.{},
 };
 
 pub const symbol = struct {
@@ -75,6 +79,7 @@ pub const symbol = struct {
     @"stroke-linecap": ?[]const u8 = null,
     @"stroke-linejoin": ?[]const u8 = null,
     aria: Aria = .{},
+    data: []const Data = &.{},
 };
 
 pub const path = struct {
@@ -91,6 +96,7 @@ pub const path = struct {
     @"stroke-linecap": ?[]const u8 = null,
     @"stroke-linejoin": ?[]const u8 = null,
     aria: Aria = .{},
+    data: []const Data = &.{},
 };
 
 pub const circle = struct {
@@ -109,6 +115,7 @@ pub const circle = struct {
     @"stroke-linecap": ?[]const u8 = null,
     @"stroke-linejoin": ?[]const u8 = null,
     aria: Aria = .{},
+    data: []const Data = &.{},
 };
 
 pub const ellipse = struct {
@@ -128,6 +135,7 @@ pub const ellipse = struct {
     @"stroke-linecap": ?[]const u8 = null,
     @"stroke-linejoin": ?[]const u8 = null,
     aria: Aria = .{},
+    data: []const Data = &.{},
 };
 
 pub const rect = struct {
@@ -149,6 +157,7 @@ pub const rect = struct {
     @"stroke-linecap": ?[]const u8 = null,
     @"stroke-linejoin": ?[]const u8 = null,
     aria: Aria = .{},
+    data: []const Data = &.{},
 };
 
 pub const line = struct {
@@ -168,6 +177,7 @@ pub const line = struct {
     @"stroke-linecap": ?[]const u8 = null,
     @"stroke-linejoin": ?[]const u8 = null,
     aria: Aria = .{},
+    data: []const Data = &.{},
 };
 
 pub const polyline = struct {
@@ -184,6 +194,7 @@ pub const polyline = struct {
     @"stroke-linecap": ?[]const u8 = null,
     @"stroke-linejoin": ?[]const u8 = null,
     aria: Aria = .{},
+    data: []const Data = &.{},
 };
 
 pub const polygon = struct {
@@ -200,6 +211,7 @@ pub const polygon = struct {
     @"stroke-linecap": ?[]const u8 = null,
     @"stroke-linejoin": ?[]const u8 = null,
     aria: Aria = .{},
+    data: []const Data = &.{},
 };
 
 pub const use = struct {
@@ -220,4 +232,5 @@ pub const use = struct {
     @"stroke-linecap": ?[]const u8 = null,
     @"stroke-linejoin": ?[]const u8 = null,
     aria: Aria = .{},
+    data: []const Data = &.{},
 };

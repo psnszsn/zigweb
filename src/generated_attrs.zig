@@ -4,6 +4,14 @@
 /// The code is a string so wildcards work: "422", "4xx", "5xx", "50x".
 pub const StatusRule = struct { []const u8, []const u8 };
 
+/// A custom data attribute, written `data-<name>="<value>"`. `name` is
+/// the attribute name after `data-`, as written in markup
+/// (`max-pairs`, which the DOM's `dataset` exposes as `maxPairs`):
+/// at least one character, no ASCII uppercase, and XML-compatible (no
+/// `:`), which is stricter than HTML; `Html` checks it. `value` is
+/// escaped like any attribute.
+pub const Data = struct { name: []const u8, value: []const u8 };
+
 /// Opt-in inheritance (htmx 4 made inheritance explicit). A true field flips
 /// the matching `Hx` attribute's serialization from `hx-x` to `hx-x:inherited`.
 pub const Inherited = struct {
@@ -208,6 +216,7 @@ pub const html = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const head = struct {
@@ -243,6 +252,7 @@ pub const head = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const title = struct {
@@ -278,6 +288,7 @@ pub const title = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const meta = struct {
@@ -319,6 +330,7 @@ pub const meta = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const link = struct {
@@ -370,6 +382,7 @@ pub const link = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const body = struct {
@@ -405,6 +418,7 @@ pub const body = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const div = struct {
@@ -440,6 +454,7 @@ pub const div = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const span = struct {
@@ -475,6 +490,7 @@ pub const span = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const p = struct {
@@ -510,6 +526,7 @@ pub const p = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const a = struct {
@@ -553,6 +570,7 @@ pub const a = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const button = struct {
@@ -602,6 +620,7 @@ pub const button = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const input = struct {
@@ -671,6 +690,7 @@ pub const input = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const br = struct {
@@ -706,6 +726,7 @@ pub const br = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const hr = struct {
@@ -741,6 +762,7 @@ pub const hr = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const ul = struct {
@@ -776,6 +798,7 @@ pub const ul = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const ol = struct {
@@ -814,6 +837,7 @@ pub const ol = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const li = struct {
@@ -850,6 +874,7 @@ pub const li = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const h1 = struct {
@@ -885,6 +910,7 @@ pub const h1 = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const h2 = struct {
@@ -920,6 +946,7 @@ pub const h2 = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const h3 = struct {
@@ -955,6 +982,7 @@ pub const h3 = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const section = struct {
@@ -990,6 +1018,7 @@ pub const section = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const nav = struct {
@@ -1025,6 +1054,7 @@ pub const nav = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const header = struct {
@@ -1060,6 +1090,7 @@ pub const header = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const footer = struct {
@@ -1095,6 +1126,7 @@ pub const footer = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const main = struct {
@@ -1130,6 +1162,7 @@ pub const main = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const form = struct {
@@ -1173,6 +1206,7 @@ pub const form = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const label = struct {
@@ -1209,6 +1243,7 @@ pub const label = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const table = struct {
@@ -1244,6 +1279,7 @@ pub const table = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const tr = struct {
@@ -1279,6 +1315,7 @@ pub const tr = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const td = struct {
@@ -1317,6 +1354,7 @@ pub const td = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const th = struct {
@@ -1357,6 +1395,7 @@ pub const th = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const thead = struct {
@@ -1392,6 +1431,7 @@ pub const thead = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const tbody = struct {
@@ -1427,6 +1467,7 @@ pub const tbody = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const script = struct {
@@ -1472,6 +1513,7 @@ pub const script = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const img = struct {
@@ -1520,6 +1562,7 @@ pub const img = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const textarea = struct {
@@ -1568,6 +1611,7 @@ pub const textarea = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const select = struct {
@@ -1610,6 +1654,7 @@ pub const select = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const option = struct {
@@ -1649,6 +1694,7 @@ pub const option = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const time = struct {
@@ -1685,6 +1731,7 @@ pub const time = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const article = struct {
@@ -1720,6 +1767,7 @@ pub const article = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const small = struct {
@@ -1755,6 +1803,7 @@ pub const small = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const details = struct {
@@ -1792,6 +1841,7 @@ pub const details = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const summary = struct {
@@ -1827,6 +1877,7 @@ pub const summary = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const strong = struct {
@@ -1862,6 +1913,7 @@ pub const strong = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const em = struct {
@@ -1897,6 +1949,7 @@ pub const em = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const b = struct {
@@ -1932,6 +1985,7 @@ pub const b = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const i = struct {
@@ -1967,6 +2021,7 @@ pub const i = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const u = struct {
@@ -2002,6 +2057,7 @@ pub const u = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const s = struct {
@@ -2037,6 +2093,7 @@ pub const s = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const code = struct {
@@ -2072,6 +2129,7 @@ pub const code = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const pre = struct {
@@ -2107,6 +2165,7 @@ pub const pre = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const kbd = struct {
@@ -2142,6 +2201,7 @@ pub const kbd = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const mark = struct {
@@ -2177,6 +2237,7 @@ pub const mark = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const abbr = struct {
@@ -2212,6 +2273,7 @@ pub const abbr = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const sup = struct {
@@ -2247,6 +2309,7 @@ pub const sup = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const sub = struct {
@@ -2282,6 +2345,7 @@ pub const sub = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const dl = struct {
@@ -2317,6 +2381,7 @@ pub const dl = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const dt = struct {
@@ -2352,6 +2417,7 @@ pub const dt = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const dd = struct {
@@ -2387,6 +2453,7 @@ pub const dd = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const h4 = struct {
@@ -2422,6 +2489,7 @@ pub const h4 = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const blockquote = struct {
@@ -2458,6 +2526,7 @@ pub const blockquote = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const address = struct {
@@ -2493,6 +2562,7 @@ pub const address = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const aside = struct {
@@ -2528,6 +2598,7 @@ pub const aside = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const figure = struct {
@@ -2563,6 +2634,7 @@ pub const figure = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const figcaption = struct {
@@ -2598,6 +2670,7 @@ pub const figcaption = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const fieldset = struct {
@@ -2636,6 +2709,7 @@ pub const fieldset = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const legend = struct {
@@ -2671,6 +2745,7 @@ pub const legend = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const datalist = struct {
@@ -2706,6 +2781,7 @@ pub const datalist = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const optgroup = struct {
@@ -2743,6 +2819,7 @@ pub const optgroup = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const output = struct {
@@ -2781,6 +2858,7 @@ pub const output = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const progress = struct {
@@ -2818,6 +2896,7 @@ pub const progress = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const meter = struct {
@@ -2859,6 +2938,7 @@ pub const meter = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const caption = struct {
@@ -2894,6 +2974,7 @@ pub const caption = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const tfoot = struct {
@@ -2929,6 +3010,7 @@ pub const tfoot = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const style = struct {
@@ -2966,6 +3048,7 @@ pub const style = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const noscript = struct {
@@ -3001,6 +3084,7 @@ pub const noscript = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const template = struct {
@@ -3040,6 +3124,7 @@ pub const template = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const dialog = struct {
@@ -3077,6 +3162,7 @@ pub const dialog = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const iframe = struct {
@@ -3122,6 +3208,7 @@ pub const iframe = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const picture = struct {
@@ -3157,6 +3244,7 @@ pub const picture = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const source = struct {
@@ -3199,6 +3287,7 @@ pub const source = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
 
 pub const canvas = struct {
@@ -3236,4 +3325,5 @@ pub const canvas = struct {
     aria: Aria = .{},
     hx: Hx = .{},
     on: On = .{},
+    data: []const Data = &.{},
 };
