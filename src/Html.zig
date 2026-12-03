@@ -74,6 +74,17 @@ const Balance = if (check_balance) struct {
         return b.open[0..b.depth];
     }
 
+    /// Panics, with the trace of that close, if a mismatch was recorded.
+    fn panicOnMismatch(b: *const Balance) void {
+        const m = b.mismatch orelse return;
+        var trace = b.trace;
+        if (b.trace_len > 0)
+            std.debug.dumpStackTrace(&.{ .return_addresses = trace[0..b.trace_len], .skipped = b.trace_skipped });
+        std.debug.panic("Html.close(.{t}) while <{t}> was still open inside it{s}", .{
+            m.closed, m.innermost, if (b.trace_len > 0) " (trace of that close above)" else "",
+        });
+    }
+
     const Problem = union(enum) { mismatch: Mismatch, unclosed: Tag };
 
     fn problem(b: *const Balance) ?Problem {
@@ -393,11 +404,16 @@ fn isDataName(name: []const u8) bool {
 pub fn close(h: *Html, comptime tag: Tag) void {
     if (comptime tag.kind() != .normal)
         @compileError("Html.close(." ++ @tagName(tag) ++ "): <" ++ @tagName(tag) ++ "> has no end tag; h.leaf wrote it whole");
-    if (comptime check_balance) h.balance.pop(tag, @returnAddress()) catch |err| switch (err) {
-        error.NothingOpen => std.debug.panic("Html.close(.{t}) with no element open", .{tag}),
-        error.NotOpen => std.debug.panic("Html.close(.{t}) with no <{t}> open; innermost open element: <{t}>", .{
-            tag, tag, h.balance.open[h.balance.depth - 1],
-        }),
+    if (comptime check_balance) h.balance.pop(tag, @returnAddress()) catch |err| {
+        // An earlier mismatch popped elements this close may have been
+        // meant for: that one is the bug to report.
+        h.balance.panicOnMismatch();
+        switch (err) {
+            error.NothingOpen => std.debug.panic("Html.close(.{t}) with no element open", .{tag}),
+            error.NotOpen => std.debug.panic("Html.close(.{t}) with no <{t}> open; innermost open element: <{t}>", .{
+                tag, tag, h.balance.open[h.balance.depth - 1],
+            }),
+        }
     };
     h.writer.print("</{s}>", .{tag.str()}) catch |err| {
         std.log.err("Html.close({s}): {}", .{ tag.str(), err });
@@ -411,14 +427,7 @@ pub fn assertBalanced(h: *const Html) void {
     if (comptime !check_balance) return;
     const b = &h.balance;
     switch (b.problem() orelse return) {
-        .mismatch => |m| {
-            var trace = b.trace;
-            if (b.trace_len > 0)
-                std.debug.dumpStackTrace(&.{ .return_addresses = trace[0..b.trace_len], .skipped = b.trace_skipped });
-            std.debug.panic("Html.close(.{t}) while <{t}> was still open inside it{s}", .{
-                m.closed, m.innermost, if (b.trace_len > 0) " (trace of that close above)" else "",
-            });
-        },
+        .mismatch => b.panicOnMismatch(),
         .unclosed => |tag| {
             var path_buf: [max_depth * 16]u8 = undefined;
             var path: Writer = .fixed(&path_buf);
