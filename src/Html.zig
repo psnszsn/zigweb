@@ -221,7 +221,8 @@ fn writeAttrs(w: *Writer, attrs: anytype) !void {
 }
 
 fn writeHxAttrs(w: *Writer, hx: generated_attrs.Hx) !void {
-    // The `?[]const u8` gate skips the non-string `inherited`/`status` fields.
+    // The `?[]const u8` gate skips the fields that are not one plain
+    // attribute (`inherited`, `status`, `on`, `sse`).
     inline for (@typeInfo(generated_attrs.Hx).@"struct".field_names) |name| {
         if (comptime @TypeOf(@field(hx, name)) == ?[]const u8) {
             if (@field(hx, name)) |val| {
@@ -245,6 +246,32 @@ fn writeHxAttrs(w: *Writer, hx: generated_attrs.Hx) !void {
         try escapeAttr(w, rule[1]);
         try w.writeAll("\"");
     }
+    for (hx.on) |rule| {
+        // As with a data attribute name: a bad event is a bug in the
+        // source, so it panics in every build mode.
+        if (!isOnEvent(rule[0]))
+            std.debug.panic("Html: invalid hx-on event \"{s}\"", .{rule[0]});
+        try w.print(" hx-on:{s}=\"", .{rule[0]});
+        try escapeAttr(w, rule[1]);
+        try w.writeAll("\"");
+    }
+    inline for (@typeInfo(generated_attrs.Sse).@"struct".field_names) |name| {
+        if (@field(hx.sse, name)) |val| {
+            try w.writeAll(" hx-sse:" ++ name ++ "=\"");
+            try escapeAttr(w, val);
+            try w.writeAll("\"");
+        }
+    }
+}
+
+/// The event of an `hx-on:<event>` attribute (`OnRule`).
+fn isOnEvent(event: []const u8) bool {
+    if (event.len == 0) return false;
+    for (event) |c| switch (c) {
+        'a'...'z', '0'...'9', '-', '.', '_', ':' => {},
+        else => return false,
+    };
+    return true;
 }
 
 fn writeAriaAttrs(w: *Writer, aria: generated_attrs.Aria) !void {
@@ -484,6 +511,39 @@ test "inline SVG icon with self-closing shapes" {
             "</g></svg>",
         out.buffered(),
     );
+}
+
+test "hx-on handlers, hx-config and the SSE extension's attributes" {
+    var buf: [512]u8 = undefined;
+    var out: Writer = .fixed(&buf);
+    var h: Html = .{ .writer = &out };
+    try h.open(.form, .{ .hx = .{
+        .post = "/scan",
+        .config = "sse.pauseOnBackground:false",
+        .on = &.{
+            .{ "htmx:after:request", "if (ctx.response.status < 400) this.reset()" },
+            .{ ":config:request", "a && b" },
+        },
+        .sse = .{ .connect = "/job/7/stream", .close = "done" },
+    } });
+    h.close(.form);
+    try std.testing.expectEqualStrings(
+        "<form hx-post=\"/scan\" hx-config=\"sse.pauseOnBackground:false\"" ++
+            " hx-on:htmx:after:request=\"if (ctx.response.status &lt; 400) this.reset()\"" ++
+            " hx-on::config:request=\"a &amp;&amp; b\"" ++
+            " hx-sse:connect=\"/job/7/stream\" hx-sse:close=\"done\"></form>",
+        out.buffered(),
+    );
+}
+
+test "hx-on events are lowercase attribute-name pieces" {
+    try std.testing.expect(isOnEvent("click"));
+    try std.testing.expect(isOnEvent("htmx:after:request"));
+    try std.testing.expect(isOnEvent("::after:request"));
+    try std.testing.expect(!isOnEvent(""));
+    try std.testing.expect(!isOnEvent("myEvent"));
+    try std.testing.expect(!isOnEvent("click\" onload=\"x"));
+    try std.testing.expect(!isOnEvent("a b"));
 }
 
 test "data attributes: several, escaped, on open and on leaf" {

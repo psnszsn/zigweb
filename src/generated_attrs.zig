@@ -4,6 +4,22 @@
 /// The code is a string so wildcards work: "422", "4xx", "5xx", "50x".
 pub const StatusRule = struct { []const u8, []const u8 };
 
+/// One `hx-on:<event>="<code>"` handler: `.{ event, code }`. The event
+/// is written as given after `hx-on:`, so an htmx event is either
+/// spelled out (`htmx:after:request`) or in htmx's shorthand
+/// (`:after:request`, written `hx-on::after:request`). HTML
+/// lowercases attribute names, so `Html` takes lowercase ASCII
+/// letters, digits and `-` `.` `_` `:` only, and panics on anything
+/// else, like a bad data attribute name.
+pub const OnRule = struct { []const u8, []const u8 };
+
+/// htmx's SSE extension (`hx-sse.js`): `hx-sse:connect` opens a stream
+/// from the URL, `hx-sse:close` names the event that closes it.
+pub const Sse = struct {
+    connect: ?[]const u8 = null,
+    close: ?[]const u8 = null,
+};
+
 /// A custom data attribute, written `data-<name>="<value>"`. `name` is
 /// the attribute name after `data-`, as written in markup
 /// (`max-pairs`, which the DOM's `dataset` exposes as `maxPairs`):
@@ -49,8 +65,11 @@ pub const Hx = struct {
     preserve: ?[]const u8 = null,
     encoding: ?[]const u8 = null,
     indicator: ?[]const u8 = null,
+    config: ?[]const u8 = null,
     inherited: Inherited = .{},
     status: []const StatusRule = &.{},
+    on: []const OnRule = &.{},
+    sse: Sse = .{},
 };
 
 pub const Aria = struct {
