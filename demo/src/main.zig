@@ -161,5 +161,6 @@ fn servePage(request: *std.http.Server.Request, comptime page: fn (root.Html) an
     try resp.init(request, .{ .respond_options = zigweb.server.html_page_headers });
     var h = resp.html();
     try root.renderPage(&h, page, session, io, app);
+    h.assertBalanced();
     try resp.end();
 }
