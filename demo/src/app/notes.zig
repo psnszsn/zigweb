@@ -226,6 +226,7 @@ pub fn handle_request(
                 try resp.init(request, .{ .respond_options = zigweb.server.html_page_headers });
                 var h = resp.html();
                 try root.renderPageWith(QueryParams, &h, page, qp, session, io, app);
+                h.assertBalanced();
                 return resp.end();
             }
             if (std.mem.startsWith(u8, t.path, "/notes/add-pill/")) {
@@ -236,6 +237,7 @@ pub fn handle_request(
                 try resp.init(request, .{ .respond_options = zigweb.server.html_partial_headers });
                 var h = resp.html();
                 try Table.renderOneFilterPill(&h, "/notes", "notes-table", filters_spec, &filter_values, qp.page, qp.size, key, null);
+                h.assertBalanced();
                 return resp.end();
             }
         },
@@ -267,6 +269,7 @@ fn renderRegion(
     var inner = resp.html();
     const h: Html = .{ .inner = &inner, .app = app, .io = undefined, .session = session };
     try renderTableRegion(h, qp);
+    inner.assertBalanced();
     try resp.end();
 }
 

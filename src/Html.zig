@@ -1,5 +1,6 @@
 const Html = @This();
 const std = @import("std");
+const builtin = @import("builtin");
 const Writer = std.Io.Writer;
 const generated_attrs = @import("generated_attrs.zig");
 const svg_attrs = @import("svg_attrs.zig");
@@ -15,14 +16,19 @@ text_writer: Writer = .{
     .vtable = &.{ .drain = drainText, .rebase = Writer.failingRebase },
 },
 /// The elements open now, checked by `close` and `assertBalanced`.
-/// Debug and ReleaseSafe only; zero-size in ReleaseFast.
+/// Debug builds only; zero-size otherwise.
 balance: Balance = .{},
 
 /// How deep elements may nest. A page's deepest path is a few dozen
 /// elements; past this `open` panics.
 pub const max_depth = 64;
 
-const Balance = if (std.debug.runtime_safety) struct {
+/// Debug only, not ReleaseSafe: a release server that missed an
+/// imbalance in testing is better off sending the browser a markup slip
+/// it repairs than panicking.
+const check_balance = builtin.mode == .debug;
+
+const Balance = if (check_balance) struct {
     open: [max_depth]Tag = undefined,
     depth: std.math.IntFittingRange(0, max_depth) = 0,
     /// The first `close` that ended an element other than the innermost
@@ -31,9 +37,11 @@ const Balance = if (std.debug.runtime_safety) struct {
     /// an outer deferred `close` legitimately finds an inner element
     /// open on a response that is thrown away.
     mismatch: ?Mismatch = null,
-    /// Where that `close` was called from.
+    /// Where that `close` was called from; empty where the build has no
+    /// stack traces.
     trace: [24]usize = undefined,
     trace_len: usize = 0,
+    trace_skipped: std.debug.SkippedAddresses = .none,
 
     const Mismatch = struct { closed: Tag, innermost: Tag };
 
@@ -55,7 +63,9 @@ const Balance = if (std.debug.runtime_safety) struct {
         const at = std.mem.findScalarLast(Tag, b.open[0..b.depth], tag) orelse return error.NotOpen;
         if (b.mismatch == null) {
             b.mismatch = .{ .closed = tag, .innermost = innermost };
-            b.trace_len = std.debug.captureCurrentStackTrace(.{ .first_address = ret_addr }, &b.trace).return_addresses.len;
+            const st = std.debug.captureCurrentStackTrace(.{ .first_address = ret_addr }, &b.trace);
+            b.trace_len = st.return_addresses.len;
+            b.trace_skipped = st.skipped;
         }
         b.depth = @intCast(at);
     }
@@ -214,7 +224,7 @@ pub const Tag = enum {
 // -- Element API --
 
 /// Start an element with content. Every `open` has exactly one `close`,
-/// innermost first (checked in Debug and ReleaseSafe, see `close`); an
+/// innermost first (checked in Debug builds, see `close`); an
 /// element without one goes through `leaf`.
 pub fn open(h: *Html, comptime tag: Tag, attrs: tag.Attrs()) !void {
     if (comptime tag.kind() != .normal)
@@ -223,7 +233,7 @@ pub fn open(h: *Html, comptime tag: Tag, attrs: tag.Attrs()) !void {
     try writeAttrs(h.writer, attrs);
     try h.writer.writeAll(">");
     h.scratch_used = 0;
-    if (comptime std.debug.runtime_safety) h.balance.push(tag) catch
+    if (comptime check_balance) h.balance.push(tag) catch
         std.debug.panic("Html.open(.{t}): more than {d} elements open", .{ tag, max_depth });
 }
 
@@ -374,8 +384,8 @@ fn isDataName(name: []const u8) bool {
     return true;
 }
 
-/// End the innermost open element, which must be a `tag`. In Debug and
-/// ReleaseSafe a `close` with no `tag` open panics at once. One that
+/// End the innermost open element, which must be a `tag`. In a Debug
+/// build a `close` with no `tag` open panics at once. One that
 /// ends a `tag` with another element still open inside it closes both
 /// (in the check; the page gets only `</tag>`), and `assertBalanced`
 /// reports it: on a failed `try` that is the deferred closes running
@@ -383,7 +393,7 @@ fn isDataName(name: []const u8) bool {
 pub fn close(h: *Html, comptime tag: Tag) void {
     if (comptime tag.kind() != .normal)
         @compileError("Html.close(." ++ @tagName(tag) ++ "): <" ++ @tagName(tag) ++ "> has no end tag; h.leaf wrote it whole");
-    if (comptime std.debug.runtime_safety) h.balance.pop(tag, @returnAddress()) catch |err| switch (err) {
+    if (comptime check_balance) h.balance.pop(tag, @returnAddress()) catch |err| switch (err) {
         error.NothingOpen => std.debug.panic("Html.close(.{t}) with no element open", .{tag}),
         error.NotOpen => std.debug.panic("Html.close(.{t}) with no <{t}> open; innermost open element: <{t}>", .{
             tag, tag, h.balance.open[h.balance.depth - 1],
@@ -396,18 +406,21 @@ pub fn close(h: *Html, comptime tag: Tag) void {
 
 /// Panic unless every element opened has been closed in order: call it
 /// where a page or fragment has been written in full, never on the path
-/// of an error (see `close`). Does nothing in ReleaseFast.
+/// of an error (see `close`). Does nothing outside Debug builds.
 pub fn assertBalanced(h: *const Html) void {
-    if (comptime !std.debug.runtime_safety) return;
+    if (comptime !check_balance) return;
     const b = &h.balance;
     switch (b.problem() orelse return) {
         .mismatch => |m| {
             var trace = b.trace;
-            std.debug.dumpStackTrace(&.{ .return_addresses = trace[0..b.trace_len], .skipped = .unknown });
-            std.debug.panic("Html.close(.{t}) while <{t}> was still open inside it (trace of that close above)", .{ m.closed, m.innermost });
+            if (b.trace_len > 0)
+                std.debug.dumpStackTrace(&.{ .return_addresses = trace[0..b.trace_len], .skipped = b.trace_skipped });
+            std.debug.panic("Html.close(.{t}) while <{t}> was still open inside it{s}", .{
+                m.closed, m.innermost, if (b.trace_len > 0) " (trace of that close above)" else "",
+            });
         },
         .unclosed => |tag| {
-            var path_buf: [max_depth * 12]u8 = undefined;
+            var path_buf: [max_depth * 16]u8 = undefined;
             var path: Writer = .fixed(&path_buf);
             for (b.openTags(), 0..) |t, i| path.print("{s}{t}", .{ if (i == 0) "" else " > ", t }) catch break;
             std.debug.panic("Html: <{t}> never closed; still open: {s}", .{ tag, path.buffered() });
@@ -716,7 +729,7 @@ test "textWriter escapes and keeps its place among the other methods" {
 }
 
 test "the tag stack follows open and close; leaf and text leave it alone" {
-    if (!std.debug.runtime_safety) return error.SkipZigTest;
+    if (!check_balance) return error.SkipZigTest;
     var buf: [256]u8 = undefined;
     var out = Writer.fixed(&buf);
     var h: Html = .{ .writer = &out };
@@ -743,7 +756,7 @@ test "the tag stack follows open and close; leaf and text leave it alone" {
 }
 
 test "close with nothing open, or with its tag not open, is an error" {
-    if (!std.debug.runtime_safety) return error.SkipZigTest;
+    if (!check_balance) return error.SkipZigTest;
     var b: Balance = .{};
     try std.testing.expectError(error.NothingOpen, b.pop(.div, @returnAddress()));
     try b.push(.div);
@@ -754,7 +767,7 @@ test "close with nothing open, or with its tag not open, is an error" {
 }
 
 test "closing an outer element with an inner one open is a mismatch at the end" {
-    if (!std.debug.runtime_safety) return error.SkipZigTest;
+    if (!check_balance) return error.SkipZigTest;
     var buf: [128]u8 = undefined;
     var out = Writer.fixed(&buf);
     var h: Html = .{ .writer = &out };
@@ -768,11 +781,10 @@ test "closing an outer element with an inner one open is a mismatch at the end" 
     try std.testing.expectEqualSlices(Tag, &.{.section}, h.balance.openTags());
     h.close(.section);
     try std.testing.expectEqual(Balance.Problem{ .mismatch = .{ .closed = .div, .innermost = .b } }, h.balance.problem().?);
-    try std.testing.expect(h.balance.trace_len > 0);
 }
 
 test "an element left open is unbalanced" {
-    if (!std.debug.runtime_safety) return error.SkipZigTest;
+    if (!check_balance) return error.SkipZigTest;
     var buf: [64]u8 = undefined;
     var out = Writer.fixed(&buf);
     var h: Html = .{ .writer = &out };
@@ -782,32 +794,80 @@ test "an element left open is unbalanced" {
     try std.testing.expectEqual(Balance.Problem{ .unclosed = .ul }, h.balance.problem().?);
 }
 
-test "a failed try runs the deferred closes past a skipped plain one" {
-    if (!std.debug.runtime_safety) return error.SkipZigTest;
+test "a failed write runs the deferred closes past a skipped plain one" {
+    if (!check_balance) return error.SkipZigTest;
+    // Passes writes on to `out`, except the one write after `fail_next`
+    // is set, like a client that went away for a moment.
+    const Flaky = struct {
+        w: Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+        out: Writer,
+        fail_next: bool = false,
+
+        fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+            const f: *@This() = @alignCast(@fieldParentPtr("w", w));
+            if (f.fail_next) {
+                f.fail_next = false;
+                return error.WriteFailed;
+            }
+            return f.out.writeSplat(data, splat);
+        }
+    };
     const page = struct {
-        fn f(h: *Html) !void {
+        fn f(h: *Html, flaky: *Flaky) !void {
             try h.open(.table, .{});
             defer h.close(.table);
             try h.open(.tbody, .{});
             try h.open(.tr, .{});
             defer h.close(.tr);
             try h.open(.td, .{});
-            return error.RowFailed;
-            // h.close(.td) and h.close(.tbody) never run.
+            try h.text("a");
+            flaky.fail_next = true;
+            try h.open(.b, .{});
+            h.close(.b);
+            h.close(.td);
+            h.close(.tbody);
         }
     }.f;
     var buf: [128]u8 = undefined;
-    var out = Writer.fixed(&buf);
-    var h: Html = .{ .writer = &out };
+    var flaky: Flaky = .{ .out = .fixed(&buf) };
+    var h: Html = .{ .writer = &flaky.w };
     // No panic on the way out: the response is thrown away and
-    // `assertBalanced` is not called on it.
-    try std.testing.expectError(error.RowFailed, page(&h));
+    // `assertBalanced` is not called on it. The failed `<b>` never went
+    // on the stack.
+    try std.testing.expectError(error.WriteFailed, page(&h, &flaky));
+    try std.testing.expectEqualStrings("<table><tbody><tr><td>a</tr></table>", flaky.out.buffered());
     try std.testing.expectEqual(0, h.balance.openTags().len);
     try std.testing.expectEqual(Balance.Problem{ .mismatch = .{ .closed = .tr, .innermost = .td } }, h.balance.problem().?);
 }
 
+test "a close ends the innermost of two open elements of its tag" {
+    if (!check_balance) return error.SkipZigTest;
+    var b: Balance = .{};
+    try b.push(.div);
+    try b.push(.div);
+    try b.push(.span);
+    try b.pop(.div, @returnAddress());
+    // The outer div stays open, for the deferred close that ends it.
+    try std.testing.expectEqualSlices(Tag, &.{.div}, b.openTags());
+    try b.pop(.div, @returnAddress());
+    try std.testing.expectEqual(Balance.Problem{ .mismatch = .{ .closed = .div, .innermost = .span } }, b.problem().?);
+}
+
+test "the first mismatch is the one reported" {
+    if (!check_balance) return error.SkipZigTest;
+    var b: Balance = .{};
+    try b.push(.ul);
+    try b.push(.li);
+    try b.push(.b);
+    try b.pop(.li, @returnAddress());
+    try b.push(.p);
+    try b.push(.i);
+    try b.pop(.ul, @returnAddress());
+    try std.testing.expectEqual(Balance.Problem{ .mismatch = .{ .closed = .li, .innermost = .b } }, b.problem().?);
+}
+
 test "the stack holds max_depth elements" {
-    if (!std.debug.runtime_safety) return error.SkipZigTest;
+    if (!check_balance) return error.SkipZigTest;
     var b: Balance = .{};
     for (0..max_depth) |_| try b.push(.div);
     try std.testing.expectError(error.TooDeep, b.push(.span));
@@ -815,7 +875,7 @@ test "the stack holds max_depth elements" {
     try std.testing.expectEqual(null, b.problem());
 }
 
-test "the check takes no space without runtime safety" {
-    if (std.debug.runtime_safety) return error.SkipZigTest;
+test "the check takes no space outside Debug" {
+    if (check_balance) return error.SkipZigTest;
     try std.testing.expectEqual(0, @sizeOf(Balance));
 }
