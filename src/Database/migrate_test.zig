@@ -358,7 +358,7 @@ test "migrate refuses to drop a table an unmanaged one references" {
     const NewTables = struct {
         pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY)" };
     };
-    try t.expectError(error.DanglingForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
+    try t.expectError(error.ConstraintForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
     try t.expect(tableExists(conn, "old_parent"));
 }
 
@@ -396,7 +396,7 @@ test "migrate refuses to drop a full-text index an unmanaged table references" {
     const NewTables = struct {
         pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY)" };
     };
-    try t.expectError(error.DanglingForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
+    try t.expectError(error.ConstraintForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
     try t.expect(tableExists(conn, "docs") and tableExists(conn, "docs_data"));
 }
 
@@ -485,4 +485,45 @@ test "migrate accepts table names that need quoting and keys into full-text stor
     try migrate.migrateSchema(NewTables, t.allocator, conn);
     try migrate.migrateSchema(NewTables, t.allocator, conn);
     try t.expect(tableExists(conn, "order item") and tableExists(conn, "refs"));
+}
+
+test "migrate keeps ON DELETE RESTRICT when dropping a parent" {
+    const conn = openMemory();
+    defer conn.close();
+    conn.execNoArgs("PRAGMA foreign_keys = true") catch unreachable;
+    try conn.execNoArgs(
+        \\CREATE TABLE old_parent (id INTEGER PRIMARY KEY);
+        \\CREATE TABLE item (id INTEGER PRIMARY KEY,
+        \\  owner INTEGER REFERENCES old_parent(id) ON DELETE CASCADE,
+        \\  guard INTEGER REFERENCES old_parent(id) ON DELETE RESTRICT);
+        \\INSERT INTO old_parent (id) VALUES (7);
+        \\INSERT INTO item (id, owner, guard) VALUES (1, 7, 7);
+    );
+    const NewTables = struct {
+        pub const item: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS item (id INTEGER PRIMARY KEY, owner INTEGER, guard INTEGER)" };
+    };
+    // Refused (SQLite reports RESTRICT as a trigger constraint), so the
+    // cascade on `owner` doesn't delete the row either.
+    if (migrate.migrateSchema(NewTables, t.allocator, conn)) |_| return error.TestUnexpectedResult else |_| {}
+    const count = (try conn.row("SELECT count(*) FROM item", .{})).?;
+    defer count.deinit();
+    try t.expectEqual(1, count.int(0));
+}
+
+test "migrate's rebuild name never matches one the new definition uses" {
+    const conn = openMemory();
+    defer conn.close();
+    // `item_x` makes `item_X` taken, so the default next pick would be the
+    // table the new definition references.
+    try conn.execNoArgs(
+        \\CREATE TABLE item (id INTEGER PRIMARY KEY, parent INTEGER, item_x INTEGER);
+        \\INSERT INTO item (id) VALUES (7);
+    );
+    const NewTables = struct {
+        pub const item: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS item (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES item_X_X(id), item_x INTEGER)" };
+    };
+    try migrate.migrateSchema(NewTables, t.allocator, conn);
+    const target = (try conn.row("SELECT \"table\" FROM pragma_foreign_key_list('item')", .{})).?;
+    defer target.deinit();
+    try t.expectEqualStrings("item_X_X", target.text(0));
 }

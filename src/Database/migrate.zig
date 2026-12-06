@@ -85,25 +85,25 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
 
     // Removed tables (in db but not in pristine), dropped in one
     // transaction. DROP TABLE deletes the rows first, so with foreign keys
-    // on, ON DELETE actions run, and a kept row still pointing into a
-    // dropped table fails the COMMIT rather than outliving its parent.
-    // Deferring the checks to COMMIT lets removed tables that reference one
-    // another go in any order. Before committing, no kept table may still
-    // declare a foreign key into a table just dropped, rows or not, unless
-    // it is rebuilt below; declared keys were checked up front
-    // (`checkForeignKeyTargets`). The write lock covers drops and checks.
+    // on, ON DELETE actions run and a kept row still pointing into a
+    // dropped table fails the drop, as checked immediately. Each removed
+    // table goes only once no other removed table references it, so
+    // children don't block their removed parents. Before committing, no
+    // kept table may still declare a foreign key into a table just
+    // dropped, rows or not, unless it is rebuilt below; declared keys were
+    // checked up front (`checkForeignKeyTargets`). The write lock covers
+    // drops and checks.
     if (hasRemovedTables(&db_tables, &pristine_tables)) {
         changes_made = true;
         conn.execNoArgs("BEGIN IMMEDIATE") catch return error.MigrateFailed;
         errdefer conn.rollback();
-        // Reset by SQLite when the transaction ends.
-        conn.execNoArgs("PRAGMA defer_foreign_keys = ON") catch return error.MigrateFailed;
         const before = try tableNames(arena, conn);
-        for (db_tables.keys()) |name| {
-            if (!pristine_tables.contains(name)) {
-                log.info("Dropping table '{s}'", .{name});
-                try dropTable(conn, name);
-            }
+        for (try childrenFirst(arena, conn, &db_tables, &pristine_tables)) |name| {
+            log.info("Dropping table '{s}'", .{name});
+            dropTable(conn, name) catch |err| {
+                log.warn("dropping table '{s}' failed: {s}", .{ name, conn.lastError() });
+                return err;
+            };
         }
         var dangling = false;
         for (try tableNames(arena, conn)) |name| {
@@ -115,10 +115,7 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
             }
         }
         if (dangling) return error.DanglingForeignKey;
-        conn.commit() catch |err| {
-            log.warn("dropping tables failed: {s}", .{conn.lastError()});
-            return err;
-        };
+        try conn.commit();
     }
 
     // Fetched up-front so the table-rebuild loop can filter out dependents
@@ -184,7 +181,7 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
             // Step 4: Create new_X with desired schema, under a name that
             // appears nowhere in the schema (`unusedTableName`), since step
             // 7's rename rewrites every reference to it.
-            const new_x = try unusedTableName(arena, conn, table_name);
+            const new_x = try unusedTableName(arena, conn, table_name, pristine_sql);
             const sql: []const u8 = pristine_sql;
             const idx = std.mem.find(u8, sql, table_name) orelse return error.MigrateFailed;
             const table_x_query = try std.fmt.allocPrintSentinel(arena, "{s}{s}{s}", .{
@@ -648,18 +645,20 @@ fn rebuiltLater(entries: anytype, name: []const u8) bool {
 }
 
 /// `base` plus as many "_X" as it takes to appear in no schema object's name
-/// or SQL, so the rename can't rewrite a foreign key, view or trigger that
-/// meant another table, and to name no temporary object, which unqualified
-/// statements would pick first.
-fn unusedTableName(arena: Allocator, conn: zqlite.Conn, base: []const u8) ![]const u8 {
+/// or SQL, nor in `declared_sql` (the table's new definition), so the rename
+/// can't rewrite a foreign key, view or trigger that meant another table,
+/// and to name no temporary object, which unqualified statements would pick
+/// first.
+fn unusedTableName(arena: Allocator, conn: zqlite.Conn, base: []const u8, declared_sql: []const u8) ![]const u8 {
     var name = try std.fmt.allocPrint(arena, "{s}_X", .{base});
     while (true) {
         const row = conn.row(
-            \\SELECT 1 FROM sqlite_schema
+            \\SELECT 1 WHERE instr(lower(?2), lower(?1)) > 0
+            \\UNION ALL SELECT 1 FROM sqlite_schema
             \\WHERE name = ?1 COLLATE NOCASE OR instr(lower(sql), lower(?1)) > 0
             \\UNION ALL SELECT 1 FROM sqlite_temp_schema
             \\WHERE name = ?1 COLLATE NOCASE OR instr(lower(sql), lower(?1)) > 0
-        , .{name}) catch return error.MigrateFailed;
+        , .{ name, declared_sql }) catch return error.MigrateFailed;
         const row_ = row orelse return name;
         row_.deinit();
         name = try std.fmt.allocPrint(arena, "{s}_X", .{name});
@@ -683,6 +682,41 @@ fn checkForeignKeyTargets(arena: Allocator, pristine: zqlite.Conn, pristine_tabl
         }
     }
     if (dangling) return error.DanglingForeignKey;
+}
+
+/// The tables in `db_tables` but not `pristine_tables`, each after every
+/// other one that references it. Tables in a reference cycle keep their
+/// order, and dropping them fails as it would have in any order.
+fn childrenFirst(arena: Allocator, conn: zqlite.Conn, db_tables: *const StringMap, pristine_tables: *const StringMap) ![]const []const u8 {
+    var remaining: std.ArrayList(Removed) = .empty;
+    for (db_tables.keys()) |name| {
+        if (pristine_tables.contains(name)) continue;
+        try remaining.append(arena, .{ .name = name, .targets = try foreignKeyList(arena, conn, name) });
+    }
+    var order: std.ArrayList([]const u8) = .empty;
+    while (remaining.items.len > 0) {
+        var next: usize = 0; // a cycle: keep the order
+        for (0..remaining.items.len) |i| {
+            if (!referencedByOthers(remaining.items, i)) {
+                next = i;
+                break;
+            }
+        }
+        try order.append(arena, remaining.orderedRemove(next).name);
+    }
+    return order.items;
+}
+
+const Removed = struct { name: []const u8, targets: []const ForeignKey };
+
+fn referencedByOthers(tables_: []const Removed, index: usize) bool {
+    for (tables_, 0..) |other, i| {
+        if (i == index) continue;
+        for (other.targets) |fk| {
+            if (std.ascii.eqlIgnoreCase(fk.table, tables_[index].name)) return true;
+        }
+    }
+    return false;
 }
 
 fn hasRemovedTables(db_tables: *const StringMap, pristine_tables: *const StringMap) bool {
