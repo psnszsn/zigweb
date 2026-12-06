@@ -113,13 +113,13 @@ grep -n -A6 '^fn checkChallenge' src/auth.zig
 ```
 
 ```output
-853:fn checkChallenge(auth: *const Auth, comptime ceremony: Ceremony, state: ?ChallengeState(ceremony), challenge: [HmacSha256.mac_length]u8, now: i64) bool {
-854-    const st = state orelse return false;
-855-    const expected = auth.challengeMac(ceremony, &st);
-856-    if (!std.crypto.timing_safe.eql([HmacSha256.mac_length]u8, expected, challenge)) return false;
-857-    return now < std.mem.readInt(i64, st[16..24], .big);
-858-}
-859-
+852:fn checkChallenge(auth: *const Auth, comptime ceremony: Ceremony, state: ?ChallengeState(ceremony), challenge: [HmacSha256.mac_length]u8, now: i64) bool {
+853-    const st = state orelse return false;
+854-    const expected = auth.challengeMac(ceremony, &st);
+855-    if (!std.crypto.timing_safe.eql([HmacSha256.mac_length]u8, expected, challenge)) return false;
+856-    return now < std.mem.readInt(i64, st[16..24], .big);
+857-}
+858-
 ```
 
 Success clears the cookie, but nothing records that a challenge was used: until it expires, a captured ceremony and its cookie verify again. The key is drawn by each `init`, so a restart fails the ceremonies in flight, and both requests of a ceremony must reach the same `Auth`.
@@ -133,29 +133,29 @@ grep -n -A22 '^fn findSession' src/auth.zig
 ```
 
 ```output
-709:fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, now: i64, touch: bool) ?i64 {
-710-    const hash = hashToken(token);
-711-    // The row is reset before the write below, so no read snapshot is open.
-712-    const user, const created, const last_seen = blk: {
-713-        const row = qs.select_session.run(@src(), db, .{zqlite.blob(&hash)}) orelse return null;
-714-        defer row.deinit();
-715-        break :blk .{ row.get(.user), row.get(.created), row.get(.last_seen) };
-716-    };
-717-    const cut = auth.cutoffs(now);
-718-    if (last_seen <= cut.idle or created <= cut.age) return null;
-719-    if (touch and now - last_seen >= last_seen_interval_s) {
-720-        // The session is valid either way; a missed write only means the
-721-        // idle timeout counts from the previous one.
-722-        qs.touch_session.run(@src(), db, .{
-723-            .now = now,
-724-            .hash = zqlite.blob(&hash),
-725-            .touch_cutoff = now - last_seen_interval_s,
-726-        }) catch {
-727-            log.err("touch session failed: {s}", .{db.conn.lastError()});
-728-        };
-729-    }
-730-    return user;
-731-}
+708:fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, now: i64, touch: bool) ?i64 {
+709-    const hash = hashToken(token);
+710-    // The row is reset before the write below, so no read snapshot is open.
+711-    const user, const created, const last_seen = blk: {
+712-        const row = qs.select_session.run(@src(), db, .{zqlite.blob(&hash)}) orelse return null;
+713-        defer row.deinit();
+714-        break :blk .{ row.get(.user), row.get(.created), row.get(.last_seen) };
+715-    };
+716-    const cut = auth.cutoffs(now);
+717-    if (last_seen <= cut.idle or created <= cut.age) return null;
+718-    if (touch and now - last_seen >= last_seen_interval_s) {
+719-        // The session is valid either way; a missed write only means the
+720-        // idle timeout counts from the previous one.
+721-        qs.touch_session.run(@src(), db, .{
+722-            .now = now,
+723-            .hash = zqlite.blob(&hash),
+724-            .touch_cutoff = now - last_seen_interval_s,
+725-        }) catch {
+726-            log.err("touch session failed: {s}", .{db.conn.lastError()});
+727-        };
+728-    }
+729-    return user;
+730-}
 ```
 
 Expired rows are deleted at login: each new session first deletes every expired one, so the table holds the live sessions plus any that expired since the last login.

@@ -703,9 +703,8 @@ fn createSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16
 }
 
 /// The user of `token`'s session if it hasn't expired at `now` (unix
-/// seconds). Moves `last_seen` to `now` once it is a day old.
-/// The user of `token`'s live session. With `touch`, a stale `last_seen` is
-/// moved to `now`; without, nothing is written.
+/// seconds). With `touch`, a `last_seen` a day old is moved to `now`;
+/// without, nothing is written.
 fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, now: i64, touch: bool) ?i64 {
     const hash = hashToken(token);
     // The row is reset before the write below, so no read snapshot is open.
