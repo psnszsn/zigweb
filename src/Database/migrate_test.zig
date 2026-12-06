@@ -221,3 +221,29 @@ test "migrate leaves foreign keys off if they were off" {
     defer fk.deinit();
     try t.expectEqual(0, fk.int(0));
 }
+
+test "migrate drops a parent that kept tables stop referencing" {
+    const conn = openMemory();
+    defer conn.close();
+    conn.execNoArgs("PRAGMA foreign_keys = true") catch unreachable;
+    try conn.execNoArgs(
+        \\CREATE TABLE old_parent (id INTEGER PRIMARY KEY);
+        \\CREATE TABLE a (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES old_parent(id));
+        \\CREATE TABLE b (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES old_parent(id));
+        \\INSERT INTO old_parent (id) VALUES (1);
+        \\INSERT INTO a (parent) VALUES (1);
+        \\INSERT INTO b (parent) VALUES (1);
+    );
+
+    // Rebuilding `a` must not trip over `b`'s old key into the dropped table.
+    const NewTables = struct {
+        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY, parent INTEGER)" };
+        pub const b: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS b (id INTEGER PRIMARY KEY, parent INTEGER)" };
+    };
+    try migrate.migrateSchema(NewTables, t.allocator, conn);
+
+    try t.expect(!tableExists(conn, "old_parent"));
+    const count = (try conn.row("SELECT (SELECT count(*) FROM a) + (SELECT count(*) FROM b)", .{})).?;
+    defer count.deinit();
+    try t.expectEqual(2, count.int(0));
+}

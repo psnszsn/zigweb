@@ -12,7 +12,7 @@ pub const Table = struct {
 };
 
 /// Initialize tables from any module that has Table-typed declarations.
-/// The module should re-export base tables (credentials, sessions) and
+/// The module should re-export base tables (users, credentials, sessions) and
 /// define its own app-specific tables.
 pub fn initTables(comptime Tables: type, conn: zqlite.Conn) !void {
     try conn.execNoArgs("BEGIN IMMEDIATE");

@@ -35,8 +35,9 @@ pub const Config = struct {
     debug_bypass: bool = false,
     secure_cookie: bool = true,
     /// When false, no new user can enroll: `handleRegisterChallenge` and
-    /// `handleRegister` answer 403 unless the caller is signed in, and a
-    /// signed-in caller can only add a passkey to their own account.
+    /// `handleRegister` answer 403 unless the caller is signed in (or 401
+    /// for `?add`, which always needs a session), and a signed-in caller can
+    /// only add a passkey to their own account.
     /// Registration is open by default: anyone who can reach the endpoints
     /// gets an account and can log in.
     allow_registration: bool = true,
@@ -73,7 +74,9 @@ pub const Queries = struct {
         .{ .kind = .row, .cols = struct { id: i64 }, .args = struct { zqlite.Blob } },
     ),
     select_user_handle: Database.Query(
-        "SELECT handle FROM auth_users WHERE id = ?",
+        // A handle stored as anything but a blob would not match itself
+        // when bound back as one, so it reads as missing (corrupt).
+        "SELECT handle FROM auth_users WHERE id = ? AND typeof(handle) = 'blob'",
         .{ .kind = .row, .cols = struct { handle: []const u8 }, .args = struct { i64 } },
     ),
     insert_credential: Database.Query(
@@ -155,7 +158,7 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
                 const slot = try ctx.pool.acquire(io);
                 defer ctx.pool.release(io, slot);
                 const now = Io.Timestamp.now(io, .real).toSeconds();
-                const user = auth.sessionUser(queries(slot), slot.db, token, now) orelse break :blk .new;
+                const user = auth.sessionUser(queries(slot), slot.db, token, now, true) orelse break :blk .new;
                 const row = queries(slot).select_user_handle.run(@src(), slot.db, .{user}) orelse break :blk .corrupt;
                 defer row.deinit();
                 const handle = row.blobNoDupe(.handle);
@@ -221,7 +224,7 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
                     const slot = try ctx.pool.acquire(io);
                     defer ctx.pool.release(io, slot);
                     const now = Io.Timestamp.now(io, .real).toSeconds();
-                    break :blk auth.sessionUser(queries(slot), slot.db, token, now) != null;
+                    break :blk auth.sessionUser(queries(slot), slot.db, token, now, true) != null;
                 };
                 if (!signed_in) return fail(request, .forbidden, "Registration closed");
             }
@@ -348,9 +351,11 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
                 };
                 defer tx.end();
                 // Inside the transaction, so a logout either commits first
-                // or waits for this registration.
+                // or waits for this registration. Read-only: a failed touch
+                // could end the transaction, leaving the inserts below to
+                // autocommit.
                 const now = Io.Timestamp.now(io, .real).toSeconds();
-                const signed_in = auth.sessionUser(qs, slot.db, token, now);
+                const signed_in = auth.sessionUser(qs, slot.db, token, now, false);
                 const existing: ?i64 = if (qs.select_user_by_handle.run(@src(), slot.db, .{zqlite.blob(handle)})) |row| id: {
                     defer row.deinit();
                     break :id row.get(.id);
@@ -661,7 +666,7 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
             defer ctx.pool.release(io, slot);
             // Read after the wait for a slot, which can cross an expiry.
             const now = Io.Timestamp.now(io, .real).toSeconds();
-            return ctx.auth.findSession(queries(slot), slot.db, token, now);
+            return ctx.auth.findSession(queries(slot), slot.db, token, now, true);
         }
     };
 }
@@ -699,7 +704,9 @@ fn createSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16
 
 /// The user of `token`'s session if it hasn't expired at `now` (unix
 /// seconds). Moves `last_seen` to `now` once it is a day old.
-fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, now: i64) ?i64 {
+/// The user of `token`'s live session. With `touch`, a stale `last_seen` is
+/// moved to `now`; without, nothing is written.
+fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, now: i64, touch: bool) ?i64 {
     const hash = hashToken(token);
     // The row is reset before the write below, so no read snapshot is open.
     const user, const created, const last_seen = blk: {
@@ -709,7 +716,7 @@ fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u
     };
     const cut = auth.cutoffs(now);
     if (last_seen <= cut.idle or created <= cut.age) return null;
-    if (now - last_seen >= last_seen_interval_s) {
+    if (touch and now - last_seen >= last_seen_interval_s) {
         // The session is valid either way; a missed write only means the
         // idle timeout counts from the previous one.
         qs.touch_session.run(@src(), db, .{
@@ -724,13 +731,11 @@ fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u
 }
 
 /// The signed-in user: `token`'s live session, or user 1 under `debug_bypass`.
-fn sessionUser(auth: *const Auth, qs: *const Queries, db: Database, token: ?[16]u8, now: i64) ?i64 {
+fn sessionUser(auth: *const Auth, qs: *const Queries, db: Database, token: ?[16]u8, now: i64, touch: bool) ?i64 {
     if (auth.config.debug_bypass) return 1;
-    return auth.findSession(qs, db, token orelse return null, now);
+    return auth.findSession(qs, db, token orelse return null, now, touch);
 }
 
-/// Error responses close the connection. The request body may be unread, and
-/// draining an arbitrarily large one just to reuse the connection isn't worth it.
 /// Whether the query string of `target` holds `flag`, bare or with a value.
 fn hasQueryFlag(target: []const u8, flag: []const u8) bool {
     const query = (std.mem.indexOfScalar(u8, target, '?') orelse return false) + 1;
@@ -742,6 +747,8 @@ fn hasQueryFlag(target: []const u8, flag: []const u8) bool {
     return false;
 }
 
+/// Error responses close the connection. The request body may be unread, and
+/// draining an arbitrarily large one just to reuse the connection isn't worth it.
 fn fail(request: *std.http.Server.Request, status: std.http.Status, msg: []const u8) !void {
     try server.respondAndClose(request, status, msg);
 }
@@ -1251,7 +1258,7 @@ const TestSessions = struct {
     }
 
     fn find(ts: *TestSessions, tok: [16]u8, now: i64) ?i64 {
-        return ts.auth.findSession(&ts.qs, ts.db, tok, now);
+        return ts.auth.findSession(&ts.qs, ts.db, tok, now, true);
     }
 
     fn int(ts: *TestSessions, sql: []const u8) !i64 {
@@ -1621,7 +1628,10 @@ test "a passkey joins the signed-in user named by its challenge, or creates one"
     const as_bob = try th.signIn(alice_id + 1, @splat(0xbb));
     try th.expectRegister(alice, @splat(3), as_bob, "403", "Not signed in as this user");
     const as_alice = try th.signIn(alice_id, @splat(0xaa));
+    // A stale last_seen stays put: the lookup in the transaction is read-only.
+    try th.exec("UPDATE auth_user_sessions SET last_seen = last_seen - 2 * 86400");
     try th.expectRegister(alice, @splat(3), as_alice, "200", registered);
+    try std.testing.expectEqual(2, try th.int("SELECT count(*) FROM auth_user_sessions WHERE last_seen < unixepoch() - 86400"));
 
     try std.testing.expectEqual(2, try th.int("SELECT count(*) FROM auth_users"));
     try std.testing.expectEqual(alice_id, try th.int("SELECT user FROM auth_credentials WHERE cred_id = X'03030303030303030303030303030303'"));
@@ -1655,9 +1665,10 @@ test "the creation options carry the signed-in user's handle" {
     var th: TestHandlers = undefined;
     try th.init(.{ .app_name = "t", .origin = TestHandlers.origin, .rp_id = "x", .secure_cookie = false });
     defer th.deinit();
-    try th.exec("INSERT INTO auth_users (id, handle) VALUES (1, zeroblob(64)), (2, X'00')");
+    try th.exec("INSERT INTO auth_users (id, handle) VALUES (1, zeroblob(64)), (2, X'00'), (3, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')");
     const as_alice = try th.signIn(1, @splat(0xaa));
     const as_corrupt = try th.signIn(2, @splat(0xcc));
+    const as_text = try th.signIn(3, @splat(0xdd));
     const alice_id = "\"user\":{\"id\":\"" ++ @as([86]u8, @splat('A')) ++ "\"";
 
     var out_buf: [2048]u8 = undefined;
@@ -1668,6 +1679,7 @@ test "the creation options carry the signed-in user's handle" {
         try std.testing.expect(std.mem.indexOf(u8, signed_in, alice_id) != null);
         try th.expectChallenge("/auth/register-challenge?add", null, "401", "Not signed in");
         try th.expectChallenge("/auth/register-challenge", as_corrupt, "500", "Corrupted user");
+        try th.expectChallenge("/auth/register-challenge?add", as_text, "500", "Corrupted user");
     }
     // Signed out, a fresh handle while registration is open.
     th.auth.config.allow_registration = true;
