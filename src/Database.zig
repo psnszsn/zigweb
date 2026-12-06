@@ -31,6 +31,8 @@ pub fn Lender(comptime Queries: type) type {
             handle: *anyopaque,
         };
 
+        /// Release each lease exactly once, through the lender that issued
+        /// it, while its pool is still alive.
         pub fn acquire(l: Self, io: std.Io) std.Io.Cancelable!Lease {
             return l.acquireFn(l.ptr, io);
         }
