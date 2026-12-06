@@ -5,6 +5,7 @@ const b64decode = (s) => Uint8Array.fromBase64(s, b64opts);
 async function register() {
   try {
     const res = await fetch('/auth/register-challenge');
+    if (!res.ok) return alert('Registration failed: ' + await res.text());
     const opts = await res.json();
     opts.challenge = b64decode(opts.challenge);
     opts.user.id = b64decode(opts.user.id);
@@ -34,6 +35,7 @@ async function register() {
 async function login() {
   try {
     const res = await fetch('/auth/login-challenge');
+    if (!res.ok) return alert('Login failed: ' + await res.text());
     const opts = await res.json();
     opts.challenge = b64decode(opts.challenge);
 

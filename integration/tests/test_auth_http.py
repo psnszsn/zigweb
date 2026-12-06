@@ -40,6 +40,8 @@ def cbor(value) -> bytes:
     if isinstance(value, str):
         raw = value.encode()
         return head(3, len(raw)) + raw
+    if isinstance(value, list):
+        return head(4, len(value)) + b"".join(cbor(v) for v in value)
     if isinstance(value, dict):
         return head(5, len(value)) + b"".join(cbor(k) + cbor(v) for k, v in value.items())
     raise TypeError(type(value))
@@ -107,6 +109,7 @@ def fetch_challenge(path):
         conn.request("GET", path)
         resp = conn.getresponse()
         assert resp.status == 200
+        assert resp.getheader("Cache-Control") == "no-store"
         return json.loads(resp.read()), resp.getheader("Set-Cookie")
     finally:
         conn.close()
@@ -181,6 +184,36 @@ def test_registration_needs_its_challenge_cookie():
         assert (status, body) == (400, b"Unknown challenge"), wrong
     status, body = json_post("/auth/register", payload, cookie=cookie)
     assert status == 200, body
+
+
+def test_login_needs_its_challenge_cookie():
+    options, set_cookie = fetch_challenge("/auth/login-challenge")
+    client_data = json.dumps(
+        {"type": "webauthn.get", "challenge": options["challenge"], "origin": BASE_URL}
+    ).encode()
+    payload = {
+        "id": b64url(b"\x01" * 16),
+        "clientDataJSON": b64url(client_data),
+        "authenticatorData": b64url(hashlib.sha256(RP_ID.encode()).digest() + bytes([0x01]) + bytes(4)),
+        "signature": b64url(b"not a DER signature"),
+    }
+    _, register_set_cookie = fetch_challenge("/auth/register-challenge")
+    name, value = cookie_pair(set_cookie).split("=", 1)
+    for wrong in (None, f"webauthn_create={value}", cookie_pair(register_set_cookie)):
+        status, body = json_post("/auth/login", payload, cookie=wrong)
+        assert (status, body) == (400, b"Unknown challenge"), wrong
+    # With its cookie, the request gets past the challenge to signature parsing.
+    status, body = json_post("/auth/login", payload, cookie=cookie_pair(set_cookie))
+    assert (status, body) == (400, b"Invalid signature format")
+
+
+def test_unknown_attestation_fields_are_skipped():
+    nested = 0
+    for _ in range(100):
+        nested = [nested]
+    status, body = register(secrets.token_bytes(16), extra={"x": nested})
+    assert status == 200, body
+    assert_alive()
 
 
 def test_successful_registration_clears_the_challenge_cookie():

@@ -30,6 +30,10 @@ def test_register_and_login(auth_page):
     # Should be authenticated
     expect(page.locator('a[href="/notes"]')).to_be_visible()
 
+    # Both ceremonies cleared their challenge cookies.
+    names = {c["name"] for c in page.context.cookies()}
+    assert not names & {"webauthn_create", "webauthn_get"}, names
+
 
 def test_login_without_credential_fails(auth_page):
     page = auth_page
