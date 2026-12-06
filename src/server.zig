@@ -54,8 +54,9 @@ pub const Response = struct {
 /// once when its phase starts and is never extended, so a client trickling
 /// bytes can't keep a connection open past it.
 pub const Timeouts = struct {
-    /// From accept, or the end of the previous response, until the request
-    /// head has arrived. Also caps how long a keep-alive connection idles.
+    /// From each `Connection.receiveHead` call (right after accept, or after
+    /// the previous response) until the request head has arrived. Also caps
+    /// how long a keep-alive connection idles.
     head: Io.Duration = .fromSeconds(10),
     /// From the end of the head, for every read of the request body.
     body: Io.Duration = .fromSeconds(30),
@@ -64,21 +65,23 @@ pub const Timeouts = struct {
 };
 
 /// An HTTP server connection whose socket reads and writes fail once the
-/// current phase's deadline (see `Timeouts`) passes. The handler sees
-/// `error.ReadFailed` or `error.WriteFailed`, and the caller then closes
-/// the stream. Self-referential, so it MUST be initialized in place via
+/// current phase's deadline (see `Timeouts`) passes, even if the socket is
+/// ready. The handler sees `error.ReadFailed` or `error.WriteFailed`, and
+/// the caller then closes the stream. A handler that catches a body read
+/// failure may still respond, within the response deadline.
+/// Self-referential, so it MUST be initialized in place via
 /// `init(&self, ...)`.
 ///
-/// A read returns on time. A write waits, until the deadline, for the
-/// socket to report room, and then blocks until the whole write is queued.
-/// Writes are capped at `max_write` bytes, which usually fits in the room
-/// the socket reported, but that isn't guaranteed: if it doesn't fit and
-/// the client has stopped reading, that one write blocks past the deadline
-/// until the client reads again or TCP gives up on the connection.
+/// A read returns by the deadline. A write waits, until the deadline, for
+/// the socket to report room, and then blocks until it is queued. Writes
+/// are capped at `max_write` bytes, which usually fits in the room the
+/// socket reported, but that isn't guaranteed: if it doesn't fit and the
+/// client has stopped reading, that one write blocks past the deadline
+/// until the client reads again or the connection drops.
 ///
-/// Needs an `Io` with concurrency (`std.Io.Threaded` has it). Without it,
-/// each read or write fails with `error.ConcurrencyUnavailable` rather than
-/// waiting with no deadline.
+/// Needs `std.Io.Threaded` on POSIX. In Zig 0.17, `Io.Threaded` on Windows
+/// fails each read and write with `error.ConcurrencyUnavailable`, and
+/// `Io.Uring` doesn't implement timed socket operations.
 pub const Connection = struct {
     io: Io,
     stream: Io.net.Stream,
@@ -137,9 +140,11 @@ pub const Connection = struct {
 
     fn readVec(r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
         const c: *Connection = @alignCast(@fieldParentPtr("reader", r));
+        // writableVector may append the reader's own buffer after `data`:
+        // leave a slot for it.
         var iovecs: [8][]u8 = undefined;
-        const dest_n, const data_size = try r.writableVector(&iovecs, data);
-        const result = c.io.operateTimeout(.{ .net_read = .{
+        const dest_n, const data_size = try r.writableVector(&iovecs, data[0..@min(data.len, iovecs.len - 1)]);
+        const result = c.operate(.{ .net_read = .{
             .socket_handle = c.stream.socket.handle,
             .data = iovecs[0..dest_n],
         } }, c.read_deadline) catch |err| return c.fail(err, error.ReadFailed);
@@ -175,7 +180,7 @@ pub const Connection = struct {
                 } else part = pattern[0..budget];
             }
         }
-        const result = c.io.operateTimeout(.{ .net_write = .{
+        const result = c.operate(.{ .net_write = .{
             .socket_handle = c.stream.socket.handle,
             .header = header,
             .data = &.{part},
@@ -183,6 +188,17 @@ pub const Connection = struct {
         } }, c.write_deadline) catch |err| return c.fail(err, error.WriteFailed);
         const n = result.net_write catch |err| return c.fail(err, error.WriteFailed);
         return w.consume(n);
+    }
+
+    /// `Io.operateTimeout`, except that once the deadline has passed it
+    /// fails without touching the socket. Past the deadline, Io.Threaded
+    /// polls without waiting and still performs the operation if the
+    /// socket is ready.
+    fn operate(c: *Connection, operation: Io.Operation, deadline: Io.Timeout) Io.OperateTimeoutError!Io.Operation.Result {
+        if (deadline.toDurationFromNow(c.io)) |left| {
+            if (left.raw.nanoseconds <= 0) return error.Timeout;
+        }
+        return c.io.operateTimeout(operation, deadline);
     }
 
     fn fail(c: *Connection, err: Error, comptime as: anytype) @TypeOf(as) {
@@ -469,10 +485,11 @@ test "Connection fails a write to a client that stops reading" {
 
     var client_writer = s.client.writer(io, &.{});
     try client_writer.interface.writeAll("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    // Taken before the response deadline is set, so it can't overstate it.
+    const start: Io.Clock.Timestamp = .now(io, .awake);
     _ = try conn.receiveHead();
 
     // Far more than loopback socket buffers hold; the client reads none.
-    const start: Io.Clock.Timestamp = .now(io, .awake);
     const chunk: [64 * 1024]u8 = @splat('x');
     const result = for (0..4096) |_| {
         conn.writer.writeAll(&chunk) catch |err| break err;
@@ -481,4 +498,133 @@ test "Connection fails a write to a client that stops reading" {
     try std.testing.expectEqual(@as(?Connection.Error, error.Timeout), conn.err);
     const ms = testElapsedMs(io, start);
     try std.testing.expect(ms >= 190 and ms < 2000);
+}
+
+fn testTrickle(io: Io, stream: Io.net.Stream) void {
+    var w = stream.writer(io, &.{});
+    const filler: [200]u8 = @splat('a');
+    for ("GET / HTTP/1.1\r\nX-Slow: " ++ filler) |byte| {
+        w.interface.writeByte(byte) catch return;
+        io.sleep(.fromMilliseconds(20), .awake) catch return;
+    }
+}
+
+test "Connection holds a trickled head to one deadline, not a per-read one" {
+    const io = std.testing.io;
+    const s = try testStreams(io);
+    defer s.client.close(io);
+    defer s.server.close(io);
+
+    var recv_buf: [1024]u8 = undefined;
+    var send_buf: [1024]u8 = undefined;
+    var conn: Connection = undefined;
+    conn.init(io, s.server, .{ .head = .fromMilliseconds(300) }, &recv_buf, &send_buf);
+
+    // A byte every 20ms: a 300ms timeout per read would never fire.
+    var trickle = try io.concurrent(testTrickle, .{ io, s.client });
+    defer trickle.cancel(io);
+
+    const start: Io.Clock.Timestamp = .now(io, .awake);
+    try std.testing.expectError(error.ReadFailed, conn.receiveHead());
+    try std.testing.expectEqual(@as(?Connection.Error, error.Timeout), conn.err);
+    const ms = testElapsedMs(io, start);
+    try std.testing.expect(ms >= 290 and ms < 2000);
+}
+
+test "Connection fails a read past its deadline even with data waiting" {
+    const io = std.testing.io;
+    const s = try testStreams(io);
+    defer s.client.close(io);
+    defer s.server.close(io);
+
+    var recv_buf: [1024]u8 = undefined;
+    var send_buf: [1024]u8 = undefined;
+    var conn: Connection = undefined;
+    conn.init(io, s.server, .{ .body = .zero }, &recv_buf, &send_buf);
+
+    var client_writer = s.client.writer(io, &.{});
+    try client_writer.interface.writeAll("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\n");
+    var request = try conn.receiveHead();
+    try client_writer.interface.writeAll("abc");
+    try io.sleep(.fromMilliseconds(50), .awake);
+
+    const body = try request.readerExpectContinue(&.{});
+    var got: [3]u8 = undefined;
+    try std.testing.expectError(error.ReadFailed, body.readSliceAll(&got));
+    try std.testing.expectEqual(@as(?Connection.Error, error.Timeout), conn.err);
+}
+
+test "Connection gives each keep-alive request a fresh head deadline" {
+    const io = std.testing.io;
+    const s = try testStreams(io);
+    defer s.client.close(io);
+    defer s.server.close(io);
+
+    var recv_buf: [1024]u8 = undefined;
+    var send_buf: [1024]u8 = undefined;
+    var conn: Connection = undefined;
+    conn.init(io, s.server, .{ .head = .fromMilliseconds(200) }, &recv_buf, &send_buf);
+
+    var client_writer = s.client.writer(io, &.{});
+    try client_writer.interface.writeAll("GET /1 HTTP/1.1\r\nHost: x\r\n\r\n");
+    var first = try conn.receiveHead();
+    // Past the first request's head deadline before the second arrives.
+    try io.sleep(.fromMilliseconds(300), .awake);
+    try first.respond("ok", .{});
+    try client_writer.interface.writeAll("GET /2 HTTP/1.1\r\nHost: x\r\n\r\n");
+    const second = try conn.receiveHead();
+    try std.testing.expectEqualStrings("/2", second.head.target);
+}
+
+fn testWriteMixed(conn: *Connection, big: []const u8) Io.Writer.Error!void {
+    const w = &conn.writer;
+    try w.writeAll("head");
+    try w.writeVecAll(@constCast(&[_][]const u8{ "", big, "tail" }));
+    try w.splatByteAll('z', 50_000);
+    try w.writeSplatAll(@constCast(&[_][]const u8{ "", "ab", "xyz" }), 7000);
+    try w.writeSplatAll(@constCast(&[_][]const u8{ "q", "never" }), 0);
+    try w.flush();
+}
+
+test "Connection writes the exact bytes through its capped drain" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const big = try gpa.alloc(u8, 40_000);
+    defer gpa.free(big);
+    for (big, 0..) |*b, i| b.* = @truncate(i *% 31);
+
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(gpa);
+    try expected.appendSlice(gpa, "head");
+    try expected.appendSlice(gpa, big);
+    try expected.appendSlice(gpa, "tail");
+    try expected.appendNTimes(gpa, 'z', 50_000);
+    try expected.appendSlice(gpa, "ab");
+    for (0..7000) |_| try expected.appendSlice(gpa, "xyz");
+    try expected.appendSlice(gpa, "q");
+
+    // Buffers smaller than and larger than `max_write`.
+    for ([_]usize{ 1, 17, Connection.max_write + 5 }) |send_len| {
+        const s = try testStreams(io);
+        defer s.client.close(io);
+        defer s.server.close(io);
+
+        const send_buf = try gpa.alloc(u8, send_len);
+        defer gpa.free(send_buf);
+        var recv_buf: [64]u8 = undefined;
+        var conn: Connection = undefined;
+        conn.init(io, s.server, .{}, &recv_buf, send_buf);
+        conn.write_deadline = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(10), .clock = .awake }) };
+
+        var writing = try io.concurrent(testWriteMixed, .{ &conn, big });
+        defer _ = writing.cancel(io) catch {};
+
+        const got = try gpa.alloc(u8, expected.items.len);
+        defer gpa.free(got);
+        var client_reader = s.client.reader(io, &.{});
+        try client_reader.interface.readSliceAll(got);
+        try writing.await(io);
+        try std.testing.expectEqualSlices(u8, expected.items, got);
+    }
 }
