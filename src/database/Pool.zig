@@ -98,9 +98,13 @@ pub fn acquire(self: *Pool, io: Io) Io.Cancelable!*Conn {
 }
 
 /// In Debug builds, panics if the connection is still inside a transaction
-/// or has a cursor open (the next request would inherit it), or was
-/// already released.
+/// or has a cursor open (the next request would inherit it), was already
+/// released, or belongs to another pool.
 pub fn release(self: *Pool, io: Io, conn: *Conn) void {
+    if (std.debug.runtime_safety) {
+        const index = (@intFromPtr(conn) -% @intFromPtr(self.conns.ptr)) / @sizeOf(Conn);
+        std.debug.assert(index < self.conns.len and &self.conns[index] == conn); // another pool's
+    }
     database.debug_checks.assertIdle(conn.raw);
     self.mutex.lockUncancelable(io);
     if (std.debug.runtime_safety) {

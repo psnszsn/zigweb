@@ -49,6 +49,7 @@ const BindingQuery = enum {
     insert_positional,
     insert_named,
     insert_returning,
+    insert_returning_many,
     select_row,
     select_named_row,
 
@@ -72,10 +73,15 @@ const BindingQuery = enum {
                 },
             },
             .insert_returning => .{
-                .sql = "INSERT INTO binding_test (flavor, flags, score) VALUES (?, 0, ?) RETURNING id, flavor, score",
+                .sql = "INSERT INTO binding_test (id, flavor, flags, score) VALUES (?, ?, 0, ?) ON CONFLICT DO NOTHING RETURNING id, flavor, score",
                 .kind = .returning,
                 .cols = struct { id: i64, flavor: Flavor, score: ?f64 },
-                .args = struct { Flavor, f64 },
+                .args = struct { i64, Flavor, f64 },
+            },
+            .insert_returning_many => .{
+                .sql = "INSERT INTO binding_test (flavor, flags) VALUES (1, 0), (2, 0) RETURNING id",
+                .kind = .returning,
+                .cols = struct { id: i64 },
             },
             .select_row => .{
                 .sql = "SELECT flavor, maybe_flavor, flags, lo, hi, score FROM binding_test WHERE id = ?",
@@ -298,7 +304,7 @@ test "savepoint refuses a transaction SQLite already rolled back" {
     try t.expect(zqlite.c.sqlite3_get_autocommit(conn.raw.conn) != 0);
 }
 
-test "returning reads its row into cols and leaves the statement reset" {
+test "returning reads its one row into cols and leaves the statement reset" {
     const pool = try openTestPool();
     defer pool.deinit();
     const conn = try pool.acquire(t.io);
@@ -306,12 +312,16 @@ test "returning reads its row into cols and leaves the statement reset" {
 
     var tx = try conn.begin();
     defer tx.end();
-    const got = BindingQuery.run(.insert_returning, tx.conn, .{ .chocolate, 1.5 });
+    const got = try BindingQuery.run(.insert_returning, tx.conn, .{ 5, .chocolate, 1.5 });
+    try t.expectEqual(@as(i64, 5), got.id);
     try t.expectEqual(Flavor.chocolate, got.flavor);
     try t.expectEqual(@as(?f64, 1.5), got.score);
+    // The conflicting insert is ignored and returns no row.
+    try t.expectError(error.NoRows, BindingQuery.run(.insert_returning, tx.conn, .{ 5, .vanilla, 2 }));
+    try t.expectError(error.MultipleRows, BindingQuery.run(.insert_returning_many, tx.conn, .{}));
     // Commit succeeds only when no statement is left mid-step.
     try tx.commit();
-    try t.expectEqual(got.id, countRows(conn));
+    try t.expectEqual(@as(i64, 3), countRows(conn));
 }
 
 const PoolTables = struct {
@@ -391,6 +401,60 @@ test "pool rejects configurations that can't share one database" {
 
     const single = try Pool.init(PoolTables, PoolQuery, .{ .size = 1, .path = ":memory:", .gpa = t.allocator });
     single.deinit();
+}
+
+/// Declared out of index order, so the tag that fails comes after one that
+/// prepared: `Conn.init` must finalize that one.
+const BadQuery = enum(u8) {
+    bad = 1,
+    good = 0,
+
+    pub fn spec(comptime q: BadQuery) database.Spec {
+        return switch (q) {
+            .good => .{ .sql = "SELECT 1", .kind = .exec },
+            .bad => .{ .sql = "SELECT nope FROM missing_table", .kind = .exec },
+        };
+    }
+};
+
+const MultiQuery = enum {
+    two,
+    pub fn spec(comptime q: MultiQuery) database.Spec {
+        return switch (q) {
+            .two => .{ .sql = "SELECT 1; SELECT 2", .kind = .exec },
+        };
+    }
+};
+
+const EmptyQuery = enum {
+    comment,
+    pub fn spec(comptime q: EmptyQuery) database.Spec {
+        return switch (q) {
+            .comment => .{ .sql = "-- nothing here", .kind = .exec },
+        };
+    }
+};
+
+fn expectInitFails(expected: anyerror, comptime Q: type) !void {
+    const raw = try zqlite.open(":memory:", database.open_flags);
+    defer raw.close();
+    try zigweb.migrate.migrateSchema(PoolTables, t.allocator, raw);
+    try t.expectError(expected, database.Conn.init(raw, Q, t.allocator));
+    // Every statement prepared before the failure was finalized.
+    try t.expect(zqlite.c.sqlite3_next_stmt(raw.conn, null) == null);
+}
+
+test "conn init fails on SQL that doesn't prepare and finalizes what it prepared" {
+    try expectInitFails(error.QueryDoesNotPrepare, BadQuery);
+}
+
+test "conn init rejects SQL that isn't exactly one statement" {
+    try expectInitFails(error.MultipleStatements, MultiQuery);
+    try expectInitFails(error.EmptyStatement, EmptyQuery);
+}
+
+test "pool init fails when a statement doesn't prepare" {
+    try t.expectError(error.QueryDoesNotPrepare, database.Pool.init(PoolTables, BadQuery, .{ .size = 1, .path = ":memory:", .gpa = t.allocator }));
 }
 
 test "pool acquire waiting on a full pool can be canceled" {

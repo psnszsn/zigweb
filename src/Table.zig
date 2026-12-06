@@ -34,7 +34,7 @@ pub fn forRows(
     comptime renderCellFn: fn (RowT, std.meta.FieldEnum(RowT.Cols), *Html) anyerror!void,
     comptime rowIdFn: ?fn (buf: []u8, row: RowT) []const u8,
     comptime valueCellFn: ?fn (RowT, std.meta.FieldEnum(RowT.Cols), *std.Io.Writer) anyerror!void,
-    rows: anytype,
+    rows: *database.Rows(RowT.spec),
     opts: struct {
         base_path: []const u8,
         table_id: []const u8,
@@ -48,7 +48,7 @@ pub fn forRows(
         colspan_fn: ?*const fn (row: *zqlite.Row, column: []const u8) usize = null,
     },
 ) Table {
-    const Iter = @typeInfo(@TypeOf(rows)).pointer.child;
+    const Iter = database.Rows(RowT.spec);
     const Field = std.meta.FieldEnum(RowT.Cols);
     const adapter = struct {
         fn next(ctx: *anyopaque, out: *zqlite.Row) bool {
@@ -1496,5 +1496,6 @@ const std = @import("std");
 const zqlite = @import("zqlite");
 const zeit = @import("zeit");
 const Html = @import("Html.zig");
+const database = @import("database.zig");
 const query_parse = @import("query_parse.zig");
 const date_range = @import("date_range.zig");

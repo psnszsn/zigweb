@@ -18,19 +18,26 @@ raw: zqlite.Conn,
 lib: std.EnumArray(Query, *c.sqlite3_stmt),
 /// Indexed by the app enum's tag.
 app: []*c.sqlite3_stmt,
-/// `@typeName` of the app's query enum, which `run` checks in safe builds.
-app_query: []const u8,
+/// Identifies the app's query enum, which `run` checks in safe builds.
+app_query: *const anyopaque,
+app_query_name: []const u8,
 
 /// Prepares every statement of `zigweb.Query` and of `Q` on `raw`, which
 /// must already be configured and migrated. Takes ownership of `raw`
 /// only on success.
 pub fn init(raw: zqlite.Conn, comptime Q: type, gpa: std.mem.Allocator) !Conn {
     comptime checkQueryEnum(Q);
-    const app_tags = std.enums.values(Q);
-    const app = try gpa.alloc(*c.sqlite3_stmt, app_tags.len);
+    const Indexer = std.enums.EnumIndexer(Q);
+    const app = try gpa.alloc(*c.sqlite3_stmt, Indexer.count);
     errdefer gpa.free(app);
 
-    var conn: Conn = .{ .raw = raw, .lib = undefined, .app = app, .app_query = @typeName(Q) };
+    var conn: Conn = .{
+        .raw = raw,
+        .lib = undefined,
+        .app = app,
+        .app_query = typeToken(Q),
+        .app_query_name = @typeName(Q),
+    };
     var lib_done: usize = 0;
     var app_done: usize = 0;
     errdefer {
@@ -41,8 +48,9 @@ pub fn init(raw: zqlite.Conn, comptime Q: type, gpa: std.mem.Allocator) !Conn {
         conn.lib.set(q, try conn.prepare(Query, q));
         lib_done += 1;
     }
-    inline for (comptime app_tags) |q| {
-        app[std.enums.EnumIndexer(Q).indexOf(q)] = try conn.prepare(Q, q);
+    // In index order, so `app[0..app_done]` is exactly what was prepared.
+    inline for (0..Indexer.count) |i| {
+        app[i] = try conn.prepare(Q, comptime Indexer.keyForIndex(i));
         app_done += 1;
     }
     return conn;
@@ -62,7 +70,7 @@ pub fn deinit(conn: *Conn, gpa: std.mem.Allocator) void {
 /// connection unusable panic, naming the query.
 pub fn run(conn: *Conn, comptime Q: type, comptime q: Q, args: database.Args(Q.spec(q))) database.Result(Q.spec(q)) {
     const s = comptime Q.spec(q);
-    const name = @typeName(Q) ++ "." ++ @tagName(q);
+    const name = comptime queryName(Q, q);
     const stmt: zqlite.Stmt = .{ .conn = conn.raw.conn, .stmt = @ptrCast(conn.statement(Q, q)) };
 
     bind(s, name, conn, stmt, args);
@@ -83,16 +91,16 @@ pub fn run(conn: *Conn, comptime Q: type, comptime q: Q, args: database.Args(Q.s
             try stmt.stepToCompletion();
         },
         .returning => {
-            const one_row = stmt.step() catch conn.fatal(name);
-            std.debug.assert(one_row);
-            // Reset before returning: a statement left mid-step keeps a
-            // transaction from committing (#73).
-            defer stmt.reset() catch unreachable;
+            // Reset before returning, as `.exec` does: a statement left
+            // mid-step keeps a transaction from committing (#73).
+            defer stmt.reset() catch {};
+            if (!try stmt.step()) return error.NoRows;
             const r: database.Row(s) = .{ .row = .{ .stmt = stmt } };
             var out: s.cols = undefined;
             inline for (@typeInfo(s.cols).@"struct".field_names) |field| {
                 @field(out, field) = r.get(@field(std.meta.FieldEnum(s.cols), field));
             }
+            if (try stmt.step()) return error.MultipleRows;
             return out;
         },
     }
@@ -143,25 +151,64 @@ fn fatal(conn: *Conn, comptime name: []const u8) noreturn {
     std.debug.panic("{s}: fatal db error: {s}", .{ name, conn.raw.lastError() });
 }
 
+/// An address unique to `T`. `@typeName` is not: it leaves out the
+/// module, so the library's `queries.Query` and an app's share a name.
+fn typeToken(comptime T: type) *const anyopaque {
+    return &struct {
+        comptime {
+            _ = T;
+        }
+        var token: u8 = 0;
+    }.token;
+}
+
+fn queryName(comptime Q: type, comptime q: Q) []const u8 {
+    return (if (Q == Query) "zigweb.Query" else @typeName(Q)) ++ "." ++ @tagName(q);
+}
+
 fn checkQueryEnum(comptime Q: type) void {
     if (Q == Query) @compileError("zigweb.Query is always prepared; pass the app's own query enum");
     if (@typeInfo(Q) != .@"enum") @compileError(@typeName(Q) ++ " is not a query enum");
+    // A non-exhaustive enum's indexer counts every value of its tag type.
+    if (@typeInfo(Q).@"enum".mode == .nonexhaustive) @compileError(@typeName(Q) ++ " must be exhaustive");
     if (std.enums.values(Q).len > 0 and !@hasDecl(Q, "spec"))
         @compileError(@typeName(Q) ++ " needs `pub fn spec(comptime q: " ++ @typeName(Q) ++ ") database.Spec`");
 }
 
+/// Prepares `q`'s SQL, which must be exactly one statement: SQLite
+/// prepares only the first and ignores any after it.
 fn prepare(conn: *Conn, comptime Q: type, comptime q: Q) !*c.sqlite3_stmt {
-    const prep = conn.raw.prepare(Q.spec(q).sql) catch |err| {
-        log.err("{s}.{s} does not prepare: {s}", .{ @typeName(Q), @tagName(q), conn.raw.lastError() });
-        return err;
+    const name = comptime queryName(Q, q);
+    var stmt: ?*c.sqlite3_stmt = null;
+    var tail: [*c]const u8 = null;
+    if (c.sqlite3_prepare_v2(conn.raw.conn, Q.spec(q).sql, -1, &stmt, &tail) != c.SQLITE_OK) {
+        logPrepareFailure("{s} does not prepare: {s}", .{ name, conn.raw.lastError() });
+        return error.QueryDoesNotPrepare;
+    }
+    errdefer _ = c.sqlite3_finalize(stmt);
+    var next: ?*c.sqlite3_stmt = null;
+    const rc = c.sqlite3_prepare_v2(conn.raw.conn, tail, -1, &next, null);
+    _ = c.sqlite3_finalize(next);
+    if (rc != c.SQLITE_OK or next != null) {
+        logPrepareFailure("{s} has more than one statement", .{name});
+        return error.MultipleStatements;
+    }
+    return stmt orelse {
+        logPrepareFailure("{s} has no statement", .{name});
+        return error.EmptyStatement;
     };
-    return @ptrCast(prep.stmt);
+}
+
+/// An error, except under `zig test`: its runner fails any test that logs
+/// one, and the tests of these failures cause them on purpose.
+fn logPrepareFailure(comptime format: []const u8, args: anytype) void {
+    if (builtin.is_test) log.warn(format, args) else log.err(format, args);
 }
 
 fn statement(conn: *Conn, comptime Q: type, comptime q: Q) *c.sqlite3_stmt {
     if (Q == Query) return conn.lib.get(q);
-    if (std.debug.runtime_safety and !std.mem.eql(u8, conn.app_query, @typeName(Q))) {
-        std.debug.panic("{s} run on a pool prepared for {s}", .{ @typeName(Q), conn.app_query });
+    if (std.debug.runtime_safety and conn.app_query != typeToken(Q)) {
+        std.debug.panic("{s} run on a pool prepared for {s}", .{ @typeName(Q), conn.app_query_name });
     }
     return conn.app[comptime std.enums.EnumIndexer(Q).indexOf(q)];
 }
@@ -307,4 +354,15 @@ fn bindValue(comptime T: type, comptime name: []const u8, conn: *Conn, stmt: zql
         },
         else => stmt.bindValue(value, index) catch conn.fatal(name),
     }
+}
+
+test "type tokens tell apart types with the same name" {
+    const a = struct {
+        const Query = enum { x };
+    };
+    const b = struct {
+        const Query = enum { x };
+    };
+    try std.testing.expect(typeToken(a.Query) != typeToken(b.Query));
+    try std.testing.expect(typeToken(a.Query) == typeToken(a.Query));
 }

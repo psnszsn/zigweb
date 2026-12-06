@@ -54,9 +54,10 @@ pub const Spec = struct {
         exec,
         row,
         rows,
-        /// An INSERT with a RETURNING clause: runs, reads its one row into
+        /// An INSERT with a RETURNING clause: runs, reads its row into
         /// `cols` and resets the statement before returning, so it is safe
-        /// inside a transaction about to commit.
+        /// inside a transaction about to commit. Returns `error.NoRows` or
+        /// `error.MultipleRows` unless it returns exactly one row.
         returning,
     };
 };
@@ -70,7 +71,7 @@ pub fn Result(comptime s: Spec) type {
         .exec => anyerror!void,
         .row => ?Row(s),
         .rows => Rows(s),
-        .returning => s.cols,
+        .returning => anyerror!s.cols,
     };
 }
 
@@ -151,6 +152,7 @@ pub fn Row(comptime s: Spec) type {
 
         row: zqlite.Row,
 
+        pub const spec = s;
         pub const Cols = s.cols;
 
         /// Reset the underlying cached stmt so the read-transaction (WAL

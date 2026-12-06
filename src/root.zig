@@ -15,6 +15,7 @@ pub const cbor = @import("cbor");
 // re-export above isn't enough for the test runner to discover them.
 test {
     _ = database.debug_checks;
+    _ = database.Conn;
     _ = Auth;
     _ = Html;
     _ = server;
