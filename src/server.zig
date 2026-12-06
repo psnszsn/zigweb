@@ -75,12 +75,17 @@ pub const Timeouts = struct {
 /// Self-referential, so it MUST be initialized in place via
 /// `init(&self, ...)`.
 ///
+/// std's stream reader and writer take no timeout yet
+/// (https://codeberg.org/ziglang/zig/issues/32166); this fills that gap.
+///
 /// A read returns by the deadline. A write waits, until the deadline, for
 /// the socket to report room, and then blocks until it is queued. Each
 /// socket write is capped at `max_write` bytes, which usually fits in the
 /// room the socket reported, but that isn't guaranteed: if it doesn't fit
 /// and the client has stopped reading, that one write blocks past the
-/// deadline until the client reads again or the connection drops.
+/// deadline until the client reads again or the connection drops. This is
+/// a std bug (https://codeberg.org/ziglang/zig/issues/37776); once timed
+/// writes stop blocking there, the overrun goes away with no change here.
 ///
 /// Needs `std.Io.Threaded` on POSIX. In Zig 0.17, `Io.Threaded` on Windows
 /// fails each read and write with `error.ConcurrencyUnavailable`, and
