@@ -42,15 +42,14 @@ pub fn init(raw: zqlite.Conn, comptime Q: type, gpa: std.mem.Allocator) !Conn {
     var app_done: usize = 0;
     errdefer {
         for (std.enums.values(Query)[0..lib_done]) |q| _ = c.sqlite3_finalize(conn.lib.get(q));
-        for (app[0..app_done]) |stmt| _ = c.sqlite3_finalize(stmt);
+        for (std.enums.values(Q)[0..app_done]) |q| _ = c.sqlite3_finalize(app[Indexer.indexOf(q)]);
     }
     inline for (comptime std.enums.values(Query)) |q| {
         conn.lib.set(q, try conn.prepare(Query, q));
         lib_done += 1;
     }
-    // In index order, so `app[0..app_done]` is exactly what was prepared.
-    inline for (0..Indexer.count) |i| {
-        app[i] = try conn.prepare(Q, comptime Indexer.keyForIndex(i));
+    inline for (comptime std.enums.values(Q)) |q| {
+        app[comptime Indexer.indexOf(q)] = try conn.prepare(Q, q);
         app_done += 1;
     }
     return conn;
@@ -100,7 +99,11 @@ pub fn run(conn: *Conn, comptime Q: type, comptime q: Q, args: database.Args(Q.s
             inline for (@typeInfo(s.cols).@"struct".field_names) |field| {
                 @field(out, field) = r.get(@field(std.meta.FieldEnum(s.cols), field));
             }
-            if (try stmt.step()) return error.MultipleRows;
+            // Step to the end even past a second row: an error SQLite
+            // reports when the statement finishes comes first.
+            var more = false;
+            while (try stmt.step()) more = true;
+            if (more) return error.MultipleRows;
             return out;
         },
     }
@@ -179,6 +182,10 @@ fn checkQueryEnum(comptime Q: type) void {
 /// prepares only the first and ignores any after it.
 fn prepare(conn: *Conn, comptime Q: type, comptime q: Q) !*c.sqlite3_stmt {
     const name = comptime queryName(Q, q);
+    comptime {
+        // SQLite stops reading at a NUL, so whatever follows it would go unchecked.
+        if (std.mem.indexOfScalar(u8, Q.spec(q).sql, 0) != null) @compileError(name ++ ": SQL contains a NUL byte");
+    }
     var stmt: ?*c.sqlite3_stmt = null;
     var tail: [*c]const u8 = null;
     if (c.sqlite3_prepare_v2(conn.raw.conn, Q.spec(q).sql, -1, &stmt, &tail) != c.SQLITE_OK) {
@@ -186,10 +193,8 @@ fn prepare(conn: *Conn, comptime Q: type, comptime q: Q) !*c.sqlite3_stmt {
         return error.QueryDoesNotPrepare;
     }
     errdefer _ = c.sqlite3_finalize(stmt);
-    var next: ?*c.sqlite3_stmt = null;
-    const rc = c.sqlite3_prepare_v2(conn.raw.conn, tail, -1, &next, null);
-    _ = c.sqlite3_finalize(next);
-    if (rc != c.SQLITE_OK or next != null) {
+    // Scanned, not prepared: preparing some PRAGMAs already applies them.
+    if (!onlyTrivia(std.mem.span(@as([*:0]const u8, @ptrCast(tail))))) {
         logPrepareFailure("{s} has more than one statement", .{name});
         return error.MultipleStatements;
     }
@@ -197,6 +202,31 @@ fn prepare(conn: *Conn, comptime Q: type, comptime q: Q) !*c.sqlite3_stmt {
         logPrepareFailure("{s} has no statement", .{name});
         return error.EmptyStatement;
     };
+}
+
+/// Whether `sql` holds only whitespace, `;` and comments, which SQLite may
+/// leave after a statement without there being a second one.
+fn onlyTrivia(sql: []const u8) bool {
+    var i: usize = 0;
+    while (i < sql.len) {
+        if (std.ascii.isWhitespace(sql[i]) or sql[i] == ';') {
+            i += 1;
+        } else if (std.mem.startsWith(u8, sql[i..], "--")) {
+            i = std.mem.indexOfScalarPos(u8, sql, i, '\n') orelse return true;
+        } else if (std.mem.startsWith(u8, sql[i..], "/*")) {
+            // SQLite ends an unterminated comment at the end of the input.
+            i = (std.mem.indexOfPos(u8, sql, i + 2, "*/") orelse return true) + 2;
+        } else return false;
+    }
+    return true;
+}
+
+test onlyTrivia {
+    try std.testing.expect(onlyTrivia(""));
+    try std.testing.expect(onlyTrivia(" ;\n;; -- done\n/* note */ /* open"));
+    try std.testing.expect(!onlyTrivia("; SELECT 2"));
+    try std.testing.expect(!onlyTrivia("-- c\nPRAGMA soft_heap_limit=1"));
+    try std.testing.expect(!onlyTrivia("/* c */x"));
 }
 
 /// An error, except under `zig test`: its runner fails any test that logs

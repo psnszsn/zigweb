@@ -57,7 +57,9 @@ pub const Spec = struct {
         /// An INSERT with a RETURNING clause: runs, reads its row into
         /// `cols` and resets the statement before returning, so it is safe
         /// inside a transaction about to commit. Returns `error.NoRows` or
-        /// `error.MultipleRows` unless it returns exactly one row.
+        /// `error.MultipleRows` unless it returns exactly one row; with
+        /// `MultipleRows` the statement has still run, so roll back the
+        /// enclosing transaction to undo it.
         returning,
     };
 };

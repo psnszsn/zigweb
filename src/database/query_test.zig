@@ -403,15 +403,17 @@ test "pool rejects configurations that can't share one database" {
     single.deinit();
 }
 
-/// Declared out of index order, so the tag that fails comes after one that
-/// prepared: `Conn.init` must finalize that one.
+/// Out of index order with a good tag on each side of the bad one, so
+/// whatever order `Conn.init` prepares in, it has prepared one by the time
+/// `bad` fails, and must finalize it.
 const BadQuery = enum(u8) {
+    good_high = 2,
     bad = 1,
-    good = 0,
+    good_low = 0,
 
     pub fn spec(comptime q: BadQuery) database.Spec {
         return switch (q) {
-            .good => .{ .sql = "SELECT 1", .kind = .exec },
+            .good_high, .good_low => .{ .sql = "SELECT 1", .kind = .exec },
             .bad => .{ .sql = "SELECT nope FROM missing_table", .kind = .exec },
         };
     }
@@ -422,6 +424,16 @@ const MultiQuery = enum {
     pub fn spec(comptime q: MultiQuery) database.Spec {
         return switch (q) {
             .two => .{ .sql = "SELECT 1; SELECT 2", .kind = .exec },
+        };
+    }
+};
+
+/// Only trailing semicolons and comments after the statement: accepted.
+const TrailingQuery = enum {
+    one,
+    pub fn spec(comptime q: TrailingQuery) database.Spec {
+        return switch (q) {
+            .one => .{ .sql = "SELECT 1;; -- done\n/* note */", .kind = .exec },
         };
     }
 };
@@ -451,6 +463,12 @@ test "conn init fails on SQL that doesn't prepare and finalizes what it prepared
 test "conn init rejects SQL that isn't exactly one statement" {
     try expectInitFails(error.MultipleStatements, MultiQuery);
     try expectInitFails(error.EmptyStatement, EmptyQuery);
+
+    const raw = try zqlite.open(":memory:", database.open_flags);
+    errdefer raw.close();
+    try zigweb.migrate.migrateSchema(PoolTables, t.allocator, raw);
+    var conn = try database.Conn.init(raw, TrailingQuery, t.allocator);
+    conn.deinit(t.allocator); // closes `raw`
 }
 
 test "pool init fails when a statement doesn't prepare" {
