@@ -247,3 +247,57 @@ test "migrate drops a parent that kept tables stop referencing" {
     defer count.deinit();
     try t.expectEqual(2, count.int(0));
 }
+
+test "migrate finishes dropping a parent on a retry after a failed rebuild" {
+    const conn = openMemory();
+    defer conn.close();
+    conn.execNoArgs("PRAGMA foreign_keys = true") catch unreachable;
+    try conn.execNoArgs(
+        \\CREATE TABLE old_parent (id INTEGER PRIMARY KEY);
+        \\CREATE TABLE a (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES old_parent(id));
+        \\CREATE TABLE b (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES old_parent(id));
+        \\INSERT INTO old_parent (id) VALUES (7);
+        \\INSERT INTO a (id, parent) VALUES (1, 7);
+        \\INSERT INTO b (id, parent) VALUES (1, 7);
+    );
+
+    // `a` gains a NOT NULL column with no default, so its rebuild fails
+    // after `old_parent` has been dropped.
+    const Broken = struct {
+        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY, parent INTEGER, x INTEGER NOT NULL)" };
+        pub const b: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS b (id INTEGER PRIMARY KEY, parent INTEGER)" };
+    };
+    try t.expectError(error.MigrateFailed, migrate.migrateSchema(Broken, t.allocator, conn));
+    try t.expect(!tableExists(conn, "old_parent"));
+
+    const Fixed = struct {
+        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY, parent INTEGER, x INTEGER NOT NULL DEFAULT 0)" };
+        pub const b: tables.Table = Broken.b;
+    };
+    try migrate.migrateSchema(Fixed, t.allocator, conn);
+    const fks = (try conn.row("SELECT count(*) FROM pragma_foreign_key_list('a') UNION ALL SELECT count(*) FROM pragma_foreign_key_list('b')", .{})).?;
+    defer fks.deinit();
+    try t.expectEqual(0, fks.int(0));
+}
+
+test "migrate's rebuild name never matches a dropped table's" {
+    const conn = openMemory();
+    defer conn.close();
+    conn.execNoArgs("PRAGMA foreign_keys = true") catch unreachable;
+    // The parent is called what the rebuild of `a` would use by default.
+    try conn.execNoArgs(
+        \\CREATE TABLE a_X (id INTEGER PRIMARY KEY);
+        \\CREATE TABLE a (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES a_X(id));
+        \\CREATE TABLE b (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES a_X(id));
+        \\INSERT INTO a_X (id) VALUES (7);
+        \\INSERT INTO a (id, parent) VALUES (1, 7);
+        \\INSERT INTO b (id, parent) VALUES (1, 7);
+    );
+    const NewTables = struct {
+        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY, parent INTEGER)" };
+        pub const b: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS b (id INTEGER PRIMARY KEY, parent INTEGER)" };
+    };
+    try migrate.migrateSchema(NewTables, t.allocator, conn);
+    try t.expect(!tableExists(conn, "a_X"));
+    try t.expect(tableExists(conn, "a") and tableExists(conn, "b"));
+}

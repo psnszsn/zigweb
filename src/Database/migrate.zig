@@ -65,7 +65,6 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
     // meanwhile, or dropping a table that another removed table still
     // references would fail (DROP TABLE deletes its rows first). Kept
     // tables reference only kept ones (`checkForeignKeyTargets`).
-    var dropped: std.ArrayList([]const u8) = .empty;
     {
         const foreign_keys = try foreignKeysOn(conn);
         conn.execNoArgs("PRAGMA foreign_keys=OFF") catch return error.MigrateFailed;
@@ -75,7 +74,6 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
                 changes_made = true;
                 log.info("Dropping table '{s}'", .{name});
                 try dropTable(conn, name);
-                try dropped.append(arena, name);
             }
         }
     }
@@ -111,7 +109,7 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
     const pristine_indexes = try getSchemaEntries(arena, pristine, "index");
     const pristine_triggers = try getSchemaEntries(arena, pristine, "trigger");
 
-    for (tables_to_migrate[0..migrate_count]) |entry| {
+    for (tables_to_migrate[0..migrate_count], 0..) |entry, entry_index| {
         const table_name = entry.name;
         const pristine_sql = entry.sql;
 
@@ -163,11 +161,15 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
             for (referencing_views) |view|
                 try dropEntry(conn, "VIEW", view.name);
 
-            // Step 4: Create new_X with desired schema
+            // Step 4: Create new_X with desired schema. Step 7's rename
+            // rewrites every reference to new_X, so its name must be one no
+            // table has or any foreign key names (such as a dropped table's).
+            const new_x = try unusedTableName(arena, conn, table_name);
             const sql: []const u8 = pristine_sql;
             const idx = std.mem.find(u8, sql, table_name) orelse return error.MigrateFailed;
-            const table_x_query = try std.fmt.allocPrintSentinel(arena, "{s}_X{s}", .{
-                sql[0 .. idx + table_name.len],
+            const table_x_query = try std.fmt.allocPrintSentinel(arena, "{s}{s}{s}", .{
+                sql[0..idx],
+                new_x,
                 sql[idx + table_name.len ..],
             }, 0);
             conn.execNoArgs(table_x_query) catch return error.MigrateFailed;
@@ -175,8 +177,8 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
             // Step 5: Transfer content from X into new_X
             const same_columns = try setIntersection(arena, &pristine_info, &db_info);
             const column_list = try std.mem.join(arena, ", ", same_columns.keys());
-            const transfer_query = try std.fmt.allocPrintSentinel(arena, "INSERT INTO {s}_X ({s}) SELECT {s} FROM {s}", .{
-                table_name, column_list, column_list, table_name,
+            const transfer_query = try std.fmt.allocPrintSentinel(arena, "INSERT INTO {s} ({s}) SELECT {s} FROM {s}", .{
+                new_x, column_list, column_list, table_name,
             }, 0);
             conn.execNoArgs(transfer_query) catch return error.MigrateFailed;
 
@@ -184,8 +186,8 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
             try dropTable(conn, table_name);
 
             // Step 7: Rename new_X to X
-            const rename_query = try std.fmt.allocPrintSentinel(arena, "ALTER TABLE {s}_X RENAME TO {s}", .{
-                table_name, table_name,
+            const rename_query = try std.fmt.allocPrintSentinel(arena, "ALTER TABLE {s} RENAME TO {s}", .{
+                new_x, table_name,
             }, 0);
             conn.execNoArgs(rename_query) catch return error.MigrateFailed;
 
@@ -234,22 +236,28 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
                 remaining = remaining[0..kept];
             }
 
-            // Step 10: Verify foreign key constraints. Rows pointing into a
-            // table dropped above belong to kept tables still awaiting their
-            // rebuild: `checkForeignKeyTargets` means each one's declared
-            // keys differ from its stored ones, so it is in this loop too.
+            // Step 10: Verify foreign key constraints. A row pointing into an
+            // undeclared (dropped) table is left alone only if its table is
+            // rebuilt later in this loop, which replaces its keys with the
+            // declared ones (`checkForeignKeyTargets`). That holds on a
+            // retry too, after an earlier run dropped the table and failed.
             var fk_rows = conn.rows("PRAGMA foreign_key_check", .{}) catch return error.MigrateFailed;
             defer fk_rows.deinit();
             while (fk_rows.next()) |row| {
-                if (containsIgnoreCase(dropped.items, row.text(2))) continue;
+                if (!containsIgnoreCase(pristine_tables.keys(), row.text(2)) and
+                    rebuiltLater(tables_to_migrate[entry_index + 1 .. migrate_count], row.text(0))) continue;
                 log.err("foreign key violation: table '{s}', rowid {}", .{ row.text(0), row.int(1) });
                 return error.ForeignKeyViolation;
             }
             if (fk_rows.err) |err| return err;
         }
 
-        // Step 11: Commit the transaction
-        try conn.commit();
+        // Step 11: Commit the transaction. A failed COMMIT can leave it open,
+        // and the foreign_keys pragma above does nothing inside one.
+        conn.commit() catch |err| {
+            conn.rollback();
+            return err;
+        };
     }
 
     // ====================================
@@ -612,6 +620,27 @@ fn foreignKeysOn(conn: zqlite.Conn) !bool {
     const row = (conn.row("PRAGMA foreign_keys", .{}) catch return error.MigrateFailed) orelse return error.MigrateFailed;
     defer row.deinit();
     return row.int(0) != 0;
+}
+
+fn rebuiltLater(entries: anytype, name: []const u8) bool {
+    for (entries) |entry| if (std.ascii.eqlIgnoreCase(entry.name, name)) return true;
+    return false;
+}
+
+/// `base` plus as many "_X" as it takes to name no schema object and no
+/// foreign key target.
+fn unusedTableName(arena: Allocator, conn: zqlite.Conn, base: []const u8) ![]const u8 {
+    var name = try std.fmt.allocPrint(arena, "{s}_X", .{base});
+    while (true) {
+        const row = conn.row(
+            \\SELECT 1 FROM sqlite_schema WHERE name = ?1 COLLATE NOCASE
+            \\UNION ALL SELECT 1 FROM sqlite_schema m, pragma_foreign_key_list(m.name) f
+            \\WHERE m.type = 'table' AND f."table" = ?1 COLLATE NOCASE
+        , .{name}) catch return error.MigrateFailed;
+        const row_ = row orelse return name;
+        row_.deinit();
+        name = try std.fmt.allocPrint(arena, "{s}_X", .{name});
+    }
 }
 
 fn containsIgnoreCase(names: []const []const u8, name: []const u8) bool {
