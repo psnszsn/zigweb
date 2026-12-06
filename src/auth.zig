@@ -81,13 +81,13 @@ pub fn init(auth: *Auth, cfg: Config, mtx: *Io.Mutex) InitError!void {
     auth.pending_challenges = ChallengeList.initBuffer(&auth.challenge_buf);
 }
 
-/// Per-request context. Bundles the `Auth` instance with the database
-/// connection and the per-slot `Queries` for that request, so every
-/// handler has a uniform 3-arg signature.
+/// Per-request context: the `Auth` instance and where to borrow a database
+/// connection. Handlers borrow one only around their statements, never
+/// while reading the request body or writing the response, so a slow
+/// client doesn't hold a connection.
 pub const Ctx = struct {
     auth: *Auth,
-    db: Database,
-    qs: *const Queries,
+    db: Database.Lender(Queries),
 
     pub fn handleRegisterChallenge(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
         const auth = ctx.auth;
@@ -115,8 +115,6 @@ pub const Ctx = struct {
 
     pub fn handleRegister(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
         const auth = ctx.auth;
-        const db = ctx.db;
-        const qs = ctx.qs;
         var read_buf: [4096]u8 = undefined;
         var body_buf: [4096]u8 = undefined;
         const body = try auth.readJsonPost(request, &read_buf, &body_buf) orelse return;
@@ -230,14 +228,25 @@ pub const Ctx = struct {
             return fail(request, .bad_request, "Unknown challenge");
         }
 
-        qs.insert_credential.run(@src(), db, .{
-            zqlite.blob(cred_id_bytes),
-            zqlite.blob(&sec1),
-        }) catch |err| {
-            if (err == error.ConstraintUnique) return fail(request, .conflict, "Credential already registered");
-            log.err("insert credential failed: {s}", .{db.conn.lastError()});
-            return fail(request, .internal_server_error, "Internal Server Error");
+        const Inserted = enum { ok, duplicate, failed };
+        const inserted: Inserted = blk: {
+            const lease = try ctx.db.acquire(io);
+            defer ctx.db.release(io, lease);
+            lease.qs.insert_credential.run(@src(), lease.db, .{
+                zqlite.blob(cred_id_bytes),
+                zqlite.blob(&sec1),
+            }) catch |err| {
+                if (err == error.ConstraintUnique) break :blk .duplicate;
+                log.err("insert credential failed: {s}", .{lease.db.conn.lastError()});
+                break :blk .failed;
+            };
+            break :blk .ok;
         };
+        switch (inserted) {
+            .ok => {},
+            .duplicate => return fail(request, .conflict, "Credential already registered"),
+            .failed => return fail(request, .internal_server_error, "Internal Server Error"),
+        }
 
         log.info("Registered credential ({} bytes)", .{cred_id_bytes.len});
 
@@ -274,8 +283,6 @@ pub const Ctx = struct {
 
     pub fn handleLogin(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
         const auth = ctx.auth;
-        const db = ctx.db;
-        const qs = ctx.qs;
         var read_buf: [4096]u8 = undefined;
         var body_buf: [4096]u8 = undefined;
         const body = try auth.readJsonPost(request, &read_buf, &body_buf) orelse return;
@@ -387,29 +394,26 @@ pub const Ctx = struct {
             return fail(request, .bad_request, "Invalid signature format");
         };
 
-        const row = qs.select_credential.run(@src(), db, .{
-            zqlite.blob(cred_id_raw[0..cred_id_len]),
-        });
-
-        if (row == null) {
-            return fail(request, .bad_request, "Unknown credential");
-        }
-
-        // Copy the credential out and release the cursor before the session
-        // insert below. A cursor left open pins this connection's read
-        // snapshot; if any other connection commits in between, the insert
-        // fails at once with SQLITE_BUSY_SNAPSHOT, which busy_timeout never
-        // retries.
+        // Copied out so the connection goes back before the signature
+        // check, and so no cursor is left open on it.
         var sec1: [65]u8 = undefined;
-        const cred_db_id = blk: {
-            const cred_row = row.?;
+        const Found = union(enum) { missing, corrupt, id: i64 };
+        const found: Found = blk: {
+            const lease = try ctx.db.acquire(io);
+            defer ctx.db.release(io, lease);
+            const cred_row = lease.qs.select_credential.run(@src(), lease.db, .{
+                zqlite.blob(cred_id_raw[0..cred_id_len]),
+            }) orelse break :blk .missing;
             defer cred_row.deinit();
             const sec1_blob = cred_row.textNoDupe(.public_key);
-            if (sec1_blob.len != sec1.len) {
-                return fail(request, .internal_server_error, "Corrupted credential");
-            }
+            if (sec1_blob.len != sec1.len) break :blk .corrupt;
             @memcpy(&sec1, sec1_blob);
-            break :blk cred_row.get(.id);
+            break :blk .{ .id = cred_row.get(.id) };
+        };
+        const cred_db_id = switch (found) {
+            .missing => return fail(request, .bad_request, "Unknown credential"),
+            .corrupt => return fail(request, .internal_server_error, "Corrupted credential"),
+            .id => |id| id,
         };
 
         const pub_key = EcdsaP256Sha256.PublicKey.fromSec1(&sec1) catch {
@@ -432,13 +436,21 @@ pub const Ctx = struct {
             error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
         };
 
-        qs.insert_session.run(@src(), db, .{
-            zqlite.blob(&token),
-            cred_db_id,
-        }) catch {
-            log.err("insert session failed: {s}", .{db.conn.lastError()});
-            return fail(request, .internal_server_error, "Internal Server Error");
+        const session_ok = blk: {
+            const lease = try ctx.db.acquire(io);
+            defer ctx.db.release(io, lease);
+            lease.qs.insert_session.run(@src(), lease.db, .{
+                zqlite.blob(&token),
+                cred_db_id,
+            }) catch {
+                log.err("insert session failed: {s}", .{lease.db.conn.lastError()});
+                break :blk false;
+            };
+            break :blk true;
         };
+        if (!session_ok) {
+            return fail(request, .internal_server_error, "Internal Server Error");
+        }
 
         const token_hex = std.fmt.bytesToHex(token, .lower);
         var cookie_buf: [cookie_buf_len]u8 = undefined;
@@ -454,18 +466,24 @@ pub const Ctx = struct {
         });
     }
 
-    pub fn handleLogout(ctx: Ctx, request: *std.http.Server.Request, _: Io) !void {
+    pub fn handleLogout(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
         if (!try server.checkExpect(request)) return;
         if (!ctx.auth.sameOrigin(request)) return fail(request, .forbidden, "Cross-origin request");
 
         const token = parseSessionToken(request);
         if (token) |t| {
-            ctx.qs.delete_session.run(@src(), ctx.db, .{
-                zqlite.blob(&t),
-            }) catch {
-                log.err("delete session failed: {s}", .{ctx.db.conn.lastError()});
-                return fail(request, .internal_server_error, "Internal Server Error");
+            const deleted = blk: {
+                const lease = try ctx.db.acquire(io);
+                defer ctx.db.release(io, lease);
+                lease.qs.delete_session.run(@src(), lease.db, .{
+                    zqlite.blob(&t),
+                }) catch {
+                    log.err("delete session failed: {s}", .{lease.db.conn.lastError()});
+                    break :blk false;
+                };
+                break :blk true;
             };
+            if (!deleted) return fail(request, .internal_server_error, "Internal Server Error");
         }
 
         // The clear repeats every attribute, Domain in particular, or a
@@ -483,12 +501,14 @@ pub const Ctx = struct {
         });
     }
 
-    pub fn getSession(ctx: Ctx, request: *std.http.Server.Request) ?i64 {
+    pub fn getSession(ctx: Ctx, request: *std.http.Server.Request, io: Io) Io.Cancelable!?i64 {
         if (ctx.auth.config.debug_bypass) return 1;
 
         const token = parseSessionToken(request) orelse return null;
 
-        const row = ctx.qs.select_session.run(@src(), ctx.db, .{
+        const lease = try ctx.db.acquire(io);
+        defer ctx.db.release(io, lease);
+        const row = lease.qs.select_session.run(@src(), lease.db, .{
             zqlite.blob(&token),
         });
         if (row) |r| {

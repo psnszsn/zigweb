@@ -50,6 +50,17 @@ pub const Response = struct {
     }
 };
 
+/// Sends a response that was rendered into memory, so a handler can build
+/// it while holding a database connection, give the connection back, and
+/// only then wait on the client.
+pub fn respondBuffered(request: *std.http.Server.Request, body: []const u8, options: std.http.Server.Request.RespondOptions) !void {
+    var opts = options;
+    // Called first, unconditionally: it also drops a pending 100 Continue.
+    const keep_alive = keepAliveOverUnreadBody(request);
+    opts.keep_alive = opts.keep_alive and keep_alive;
+    try request.respond(body, opts);
+}
+
 /// Generate an etag value from random bytes.
 /// Returns a quoted 16-character hex string suitable for HTTP ETag headers.
 pub fn generateEtag(io: Io) [18]u8 {

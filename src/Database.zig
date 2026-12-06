@@ -13,6 +13,34 @@ conn: zqlite.Conn,
 
 pub const Pool = @import("Database/pool.zig").Pool;
 
+/// Hands out a connection, with its `Queries`, for one stretch of database
+/// work. Code that knows only its own Queries type (such as `Auth`) takes
+/// one, so it can borrow a connection around its statements and give it
+/// back before waiting on a client. `Pool.lender` builds one.
+pub fn Lender(comptime Queries: type) type {
+    return struct {
+        const Self = @This();
+
+        ptr: *anyopaque,
+        acquireFn: *const fn (ptr: *anyopaque, io: std.Io) std.Io.Cancelable!Lease,
+        releaseFn: *const fn (ptr: *anyopaque, io: std.Io, lease: Lease) void,
+
+        pub const Lease = struct {
+            db: Database,
+            qs: *const Queries,
+            handle: *anyopaque,
+        };
+
+        pub fn acquire(l: Self, io: std.Io) std.Io.Cancelable!Lease {
+            return l.acquireFn(l.ptr, io);
+        }
+
+        pub fn release(l: Self, io: std.Io, lease: Lease) void {
+            l.releaseFn(l.ptr, io, lease);
+        }
+    };
+}
+
 pub const open_flags = zqlite.OpenFlags.Create | zqlite.OpenFlags.ReadWrite | zqlite.OpenFlags.EXResCode;
 
 /// Open the database and set pragmas. Does not create tables or run migrations.

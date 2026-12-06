@@ -1,15 +1,19 @@
 //! A fixed set of connections to one database, each with its own prepared
 //! statements, so concurrent handlers never share a connection or a
-//! statement. Acquire a slot per request and release it when done:
+//! statement. Acquire a slot around a stretch of database work and release
+//! it before waiting on the client (reading a body, writing a response):
 //!
-//!     const slot = try pool.acquire(io);
-//!     defer pool.release(io, slot);
-//!     try slot.qs.app.insert_note.run(@src(), slot.db, .{ ... });
+//!     {
+//!         const slot = try pool.acquire(io);
+//!         defer pool.release(io, slot);
+//!         try slot.qs.app.insert_note.run(@src(), slot.db, .{ ... });
+//!     }
+//!     try respond(...);
 //!
-//! `acquire` waits while every connection is in use. A slot held across
-//! client I/O (reading the body, writing the response) is unavailable for
-//! that long, so `size` stalled clients block every database route; put a
-//! buffering proxy in front or acquire only around the database work.
+//! `acquire` waits while every connection is in use, so a slot held across
+//! client I/O lets `size` slow clients stall every database route. To send
+//! rows, render them into memory while holding the slot and write after
+//! releasing it.
 const std = @import("std");
 const Io = std.Io;
 const zqlite = @import("zqlite");
@@ -111,6 +115,24 @@ pub fn Pool(comptime Tables: type, comptime Statements: type) type {
             self.available += 1;
             self.mutex.unlock(io);
             self.cond.signal(io);
+        }
+
+        /// A `Database.Lender` for one field of `Statements`, for code that
+        /// knows only that field's Queries type.
+        pub fn lender(self: *Self, comptime field: std.meta.FieldEnum(Statements)) Database.Lender(@FieldType(Statements, @tagName(field))) {
+            const L = Database.Lender(@FieldType(Statements, @tagName(field)));
+            const impl = struct {
+                fn acquire(ptr: *anyopaque, io: Io) Io.Cancelable!L.Lease {
+                    const pool: *Self = @ptrCast(@alignCast(ptr));
+                    const slot = try pool.acquire(io);
+                    return .{ .db = slot.db, .qs = &@field(slot.qs, @tagName(field)), .handle = slot };
+                }
+                fn release(ptr: *anyopaque, io: Io, lease: L.Lease) void {
+                    const pool: *Self = @ptrCast(@alignCast(ptr));
+                    pool.release(io, @ptrCast(@alignCast(lease.handle)));
+                }
+            };
+            return .{ .ptr = self, .acquireFn = impl.acquire, .releaseFn = impl.release };
         }
 
         fn initStatements(db: Database) Statements {
