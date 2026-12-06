@@ -8,8 +8,9 @@
 //!
 //! `acquire` waits while every connection is in use. A slot held across
 //! client I/O (reading the body, writing the response) is unavailable for
-//! that long, so `size` stalled clients block every database route; put a
-//! buffering proxy in front or acquire only around the database work.
+//! that long, so `size` stalled clients block every database route until
+//! their connections time out: give each connection a deadline with
+//! `server.Watchdog`.
 const std = @import("std");
 const Io = std.Io;
 const zqlite = @import("zqlite");

@@ -257,7 +257,7 @@ pub fn getSession(request: *std.http.Server.Request) ?i64 {
 
 ### Server utilities (src/server.zig)
 
-Stateless HTTP helpers: ETag-based static file serving with 304 support, redirects, 404 responses, and URL path parsing.
+Stateless HTTP helpers: ETag-based static file serving with 304 support, redirects, 404 responses, and URL path parsing. `Watchdog` (src/server/Watchdog.zig) shuts down connections that miss their deadline, so a client that stops sending or reading can't hold its handler, or the database slot it acquired, forever.
 
 ```bash
 sed -n '/^pub fn/p' src/server.zig
