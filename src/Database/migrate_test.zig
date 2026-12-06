@@ -275,7 +275,7 @@ test "migrate finishes dropping a parent on a retry after a failed rebuild" {
         pub const b: tables.Table = Broken.b;
     };
     try migrate.migrateSchema(Fixed, t.allocator, conn);
-    const fks = (try conn.row("SELECT count(*) FROM pragma_foreign_key_list('a') UNION ALL SELECT count(*) FROM pragma_foreign_key_list('b')", .{})).?;
+    const fks = (try conn.row("SELECT (SELECT count(*) FROM pragma_foreign_key_list('a')) + (SELECT count(*) FROM pragma_foreign_key_list('b'))", .{})).?;
     defer fks.deinit();
     try t.expectEqual(0, fks.int(0));
 }
@@ -300,4 +300,43 @@ test "migrate's rebuild name never matches a dropped table's" {
     try migrate.migrateSchema(NewTables, t.allocator, conn);
     try t.expect(!tableExists(conn, "a_X"));
     try t.expect(tableExists(conn, "a") and tableExists(conn, "b"));
+}
+
+test "migrate refuses to drop a table an unmanaged one references" {
+    const conn = openMemory();
+    defer conn.close();
+    conn.execNoArgs("PRAGMA foreign_keys = true") catch unreachable;
+    try conn.execNoArgs(
+        \\CREATE TABLE old_parent (id INTEGER PRIMARY KEY);
+        \\CREATE TABLE _litestream_child (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES old_parent(id));
+        \\CREATE TABLE a (id INTEGER PRIMARY KEY);
+        \\INSERT INTO old_parent (id) VALUES (7);
+        \\INSERT INTO _litestream_child (id, parent) VALUES (1, 7);
+    );
+    // Nothing needs a rebuild, so no later check would see the dangling key.
+    const NewTables = struct {
+        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY)" };
+    };
+    try t.expectError(error.DanglingForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
+    try t.expect(tableExists(conn, "old_parent"));
+}
+
+test "migrate's rebuild name never matches one a view uses" {
+    const conn = openMemory();
+    defer conn.close();
+    try conn.execNoArgs(
+        \\CREATE TABLE a (id INTEGER PRIMARY KEY);
+        \\CREATE INDEX a_X ON a (id);
+        \\CREATE TABLE a_X_X (id INTEGER PRIMARY KEY);
+        \\CREATE VIEW v AS SELECT id FROM A_X_X;
+    );
+    const NewTables = struct {
+        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY, n INTEGER)" };
+    };
+    // The view names a dropped table, so the rebuild's rename fails rather
+    // than quietly pointing the view at `a`.
+    try t.expectError(error.MigrateFailed, migrate.migrateSchema(NewTables, t.allocator, conn));
+    const view = (try conn.row("SELECT instr(lower(sql), 'a_x_x') > 0 FROM sqlite_schema WHERE name = 'v'", .{})).?;
+    defer view.deinit();
+    try t.expectEqual(1, view.int(0));
 }
