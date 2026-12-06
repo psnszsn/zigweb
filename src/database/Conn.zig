@@ -101,7 +101,14 @@ pub fn run(conn: *Conn, comptime Q: type, comptime q: Q, args: database.Args(Q.s
             const r: database.Row(s) = .{ .row = .{ .stmt = stmt } };
             var out: s.cols = undefined;
             inline for (@typeInfo(s.cols).@"struct".field_names) |field| {
-                if (@typeInfo(@FieldType(s.cols, field)) == .pointer)
+                const C = @FieldType(s.cols, field);
+                const Value = switch (@typeInfo(C)) {
+                    .optional => |opt| opt.child,
+                    else => C,
+                };
+                if (Value == void)
+                    @compileError(name ++ ": .returning column `" ++ field ++ "` needs a concrete type, not void");
+                if (Value == []const u8 or Value == []u8)
                     @compileError(name ++ ": a .returning column can't be text: the statement is reset before it returns. Return the row's id and read the text with a .row query");
                 @field(out, field) = r.get(@field(std.meta.FieldEnum(s.cols), field));
             }
@@ -205,10 +212,18 @@ fn prepare(conn: *Conn, comptime Q: type, comptime q: Q) !*c.sqlite3_stmt {
         logPrepareFailure("{s} has more than one statement", .{name});
         return error.MultipleStatements;
     }
-    return stmt orelse {
+    const prepared = stmt orelse {
         logPrepareFailure("{s} has no statement", .{name});
         return error.EmptyStatement;
     };
+    // Columns are read by position; one past the end reads as NULL or 0.
+    const declared = @typeInfo(Q.spec(q).cols).@"struct".field_names.len;
+    const returned: usize = @intCast(c.sqlite3_column_count(prepared));
+    if (declared > returned) {
+        logPrepareFailure("{s} declares {d} columns but returns {d}", .{ name, declared, returned });
+        return error.MissingColumns;
+    }
+    return prepared;
 }
 
 /// Whether `sql` holds only whitespace, `;` and comments, which SQLite may

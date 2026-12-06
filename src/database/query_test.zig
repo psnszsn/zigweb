@@ -583,6 +583,16 @@ const EmptyQuery = enum {
     }
 };
 
+/// Declares a column its SQL doesn't return.
+const ShortQuery = enum {
+    one,
+    pub fn spec(comptime q: ShortQuery) database.Spec {
+        return switch (q) {
+            .one => .{ .sql = "INSERT INTO items (id) VALUES (1) RETURNING id", .kind = .returning, .cols = struct { id: i64, version: i64 } },
+        };
+    }
+};
+
 fn expectInitFails(expected: anyerror, comptime Q: type) !void {
     const raw = try zqlite.open(":memory:", database.open_flags);
     defer raw.close();
@@ -596,9 +606,10 @@ test "conn init fails on SQL that doesn't prepare and finalizes what it prepared
     try expectInitFails(error.QueryDoesNotPrepare, BadQuery);
 }
 
-test "conn init rejects SQL that isn't exactly one statement" {
+test "conn init rejects SQL that isn't exactly one statement or lacks a declared column" {
     try expectInitFails(error.MultipleStatements, MultiQuery);
     try expectInitFails(error.EmptyStatement, EmptyQuery);
+    try expectInitFails(error.MissingColumns, ShortQuery);
 
     const raw = try zqlite.open(":memory:", database.open_flags);
     errdefer raw.close();
