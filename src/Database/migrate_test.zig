@@ -222,7 +222,7 @@ test "migrate leaves foreign keys off if they were off" {
     try t.expectEqual(0, fk.int(0));
 }
 
-test "migrate drops a parent that kept tables stop referencing" {
+test "migrate refuses to drop a parent that kept rows still reference" {
     const conn = openMemory();
     defer conn.close();
     conn.execNoArgs("PRAGMA foreign_keys = true") catch unreachable;
@@ -235,23 +235,65 @@ test "migrate drops a parent that kept tables stop referencing" {
         \\INSERT INTO b (parent) VALUES (1);
     );
 
-    // Rebuilding `a` must not trip over `b`'s old key into the dropped table.
+    // The rows would outlive their parent, so the drop is refused and
+    // rolled back even though the declared tables no longer reference it.
     const NewTables = struct {
         pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY, parent INTEGER)" };
         pub const b: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS b (id INTEGER PRIMARY KEY, parent INTEGER)" };
     };
-    try migrate.migrateSchema(NewTables, t.allocator, conn);
+    try t.expectError(error.ConstraintForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
 
-    try t.expect(!tableExists(conn, "old_parent"));
-    const count = (try conn.row("SELECT (SELECT count(*) FROM a) + (SELECT count(*) FROM b)", .{})).?;
+    try t.expect(tableExists(conn, "old_parent"));
+    const count = (try conn.row("SELECT (SELECT count(*) FROM a WHERE parent = 1) + (SELECT count(*) FROM b WHERE parent = 1)", .{})).?;
     defer count.deinit();
     try t.expectEqual(2, count.int(0));
 }
 
-test "migrate finishes dropping a parent on a retry after a failed rebuild" {
+test "migrate runs ON DELETE actions when dropping a parent" {
     const conn = openMemory();
     defer conn.close();
     conn.execNoArgs("PRAGMA foreign_keys = true") catch unreachable;
+    try conn.execNoArgs(
+        \\CREATE TABLE old_parent (id INTEGER PRIMARY KEY);
+        \\CREATE TABLE new_parent (id INTEGER PRIMARY KEY);
+        \\CREATE TABLE item (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES old_parent(id) ON DELETE SET NULL);
+        \\INSERT INTO old_parent (id) VALUES (7);
+        \\INSERT INTO new_parent (id) VALUES (7);
+        \\INSERT INTO item (id, parent) VALUES (1, 7);
+    );
+    // `item` moves to `new_parent`; its old 7 must not become new_parent's 7.
+    const NewTables = struct {
+        pub const new_parent: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS new_parent (id INTEGER PRIMARY KEY)" };
+        pub const item: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS item (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES new_parent(id) ON DELETE SET NULL)" };
+    };
+    try migrate.migrateSchema(NewTables, t.allocator, conn);
+    const parent = (try conn.row("SELECT parent IS NULL FROM item WHERE id = 1", .{})).?;
+    defer parent.deinit();
+    try t.expectEqual(1, parent.int(0));
+}
+
+test "migrate keeps declared keys into tables it doesn't manage" {
+    const conn = openMemory();
+    defer conn.close();
+    conn.execNoArgs("PRAGMA foreign_keys = true") catch unreachable;
+    try conn.execNoArgs(
+        \\CREATE TABLE _litestream_seq (id INTEGER PRIMARY KEY);
+        \\INSERT INTO _litestream_seq (id) VALUES (1);
+    );
+    const NewTables = struct {
+        pub const ref: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS checkpoint_ref (id INTEGER PRIMARY KEY, seq INTEGER REFERENCES _litestream_seq(id))" };
+    };
+    try migrate.migrateSchema(NewTables, t.allocator, conn);
+    try conn.execNoArgs("INSERT INTO checkpoint_ref (seq) VALUES (1)");
+    try migrate.migrateSchema(NewTables, t.allocator, conn);
+    try t.expect(tableExists(conn, "_litestream_seq"));
+}
+
+test "migrate finishes dropping a parent on a retry after a failed rebuild" {
+    // With foreign keys off nothing stops the drop, so rows of tables
+    // rebuilt later may point into the dropped table meanwhile.
+    const conn = openMemory();
+    defer conn.close();
     try conn.execNoArgs(
         \\CREATE TABLE old_parent (id INTEGER PRIMARY KEY);
         \\CREATE TABLE a (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES old_parent(id));
@@ -283,7 +325,6 @@ test "migrate finishes dropping a parent on a retry after a failed rebuild" {
 test "migrate's rebuild name never matches a dropped table's" {
     const conn = openMemory();
     defer conn.close();
-    conn.execNoArgs("PRAGMA foreign_keys = true") catch unreachable;
     // The parent is called what the rebuild of `a` would use by default.
     try conn.execNoArgs(
         \\CREATE TABLE a_X (id INTEGER PRIMARY KEY);

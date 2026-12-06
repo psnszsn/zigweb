@@ -34,7 +34,7 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
     const db_tables = try getTables(arena, conn);
     // Tables missing from `Tables` are dropped below, so a declared foreign
     // key into one would be left dangling. Refuse before changing anything.
-    try checkForeignKeyTargets(arena, pristine, &pristine_tables);
+    try checkForeignKeyTargets(arena, pristine, &pristine_tables, &db_tables);
 
     // New tables (in pristine but not in db)
     for (pristine_tables.keys(), pristine_tables.values()) |name, sql| {
@@ -84,20 +84,20 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
     }
 
     // Removed tables (in db but not in pristine), dropped in one
-    // transaction. Foreign keys are off meanwhile, or dropping a table that
-    // another removed table still references would fail (DROP TABLE deletes
-    // its rows first). Before committing, no kept table outside `Tables`
-    // (such as `_litestream*`) may have a foreign key into a table that was
-    // just dropped, with or without rows. Declared tables reference only
-    // declared ones (`checkForeignKeyTargets`) or are rebuilt below. The
-    // write lock covers the drops and the check.
+    // transaction. DROP TABLE deletes the rows first, so with foreign keys
+    // on, ON DELETE actions run, and a kept row still pointing into a
+    // dropped table fails the COMMIT rather than outliving its parent.
+    // Deferring the checks to COMMIT lets removed tables that reference one
+    // another go in any order. Before committing, no kept table may still
+    // declare a foreign key into a table just dropped, rows or not, unless
+    // it is rebuilt below; declared keys were checked up front
+    // (`checkForeignKeyTargets`). The write lock covers drops and checks.
     if (hasRemovedTables(&db_tables, &pristine_tables)) {
         changes_made = true;
-        const foreign_keys = try foreignKeysOn(conn);
-        conn.execNoArgs("PRAGMA foreign_keys=OFF") catch return error.MigrateFailed;
-        defer if (foreign_keys) conn.execNoArgs("PRAGMA foreign_keys=ON") catch {};
         conn.execNoArgs("BEGIN IMMEDIATE") catch return error.MigrateFailed;
         errdefer conn.rollback();
+        // Reset by SQLite when the transaction ends.
+        conn.execNoArgs("PRAGMA defer_foreign_keys = ON") catch return error.MigrateFailed;
         const before = try tableNames(arena, conn);
         for (db_tables.keys()) |name| {
             if (!pristine_tables.contains(name)) {
@@ -107,15 +107,18 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
         }
         var dangling = false;
         for (try tableNames(arena, conn)) |name| {
-            if (containsIgnoreCase(pristine_tables.keys(), name)) continue;
+            if (rebuiltLater(tables_to_migrate[0..migrate_count], name)) continue;
             for (try foreignKeyList(arena, conn, name)) |fk| {
                 if (!containsIgnoreCase(before, fk.table) or try tableExists(conn, fk.table)) continue;
-                log.warn("table '{s}' references '{s}', which would be dropped", .{ name, fk.table });
+                log.warn("table '{s}' references '{s}', which is being dropped", .{ name, fk.table });
                 dangling = true;
             }
         }
         if (dangling) return error.DanglingForeignKey;
-        try conn.commit();
+        conn.commit() catch |err| {
+            log.warn("dropping tables failed: {s}", .{conn.lastError()});
+            return err;
+        };
     }
 
     // Fetched up-front so the table-rebuild loop can filter out dependents
@@ -668,14 +671,14 @@ fn containsIgnoreCase(names: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-/// Fails if a table in `db_tables` has a foreign key into a table `db`
-/// lacks (such as one only the database being migrated has).
-fn checkForeignKeyTargets(arena: Allocator, db: zqlite.Conn, db_tables: *const StringMap) !void {
+/// Fails if a declared table has a foreign key into a table the migration
+/// drops: one in `db_tables` but not in `pristine_tables`.
+fn checkForeignKeyTargets(arena: Allocator, pristine: zqlite.Conn, pristine_tables: *const StringMap, db_tables: *const StringMap) !void {
     var dangling = false;
-    for (db_tables.keys()) |name| {
-        for (try foreignKeyList(arena, db, name)) |fk| {
-            if (try tableExists(db, fk.table)) continue;
-            log.warn("table '{s}' references undeclared table '{s}'", .{ name, fk.table });
+    for (pristine_tables.keys()) |name| {
+        for (try foreignKeyList(arena, pristine, name)) |fk| {
+            if (!containsIgnoreCase(db_tables.keys(), fk.table) or containsIgnoreCase(pristine_tables.keys(), fk.table)) continue;
+            log.warn("table '{s}' references '{s}', which is not declared and would be dropped", .{ name, fk.table });
             dangling = true;
         }
     }
