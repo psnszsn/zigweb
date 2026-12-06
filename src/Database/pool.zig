@@ -52,7 +52,9 @@ pub fn Pool(comptime Tables: type, comptime Statements: type) type {
 
         pub fn init(cfg: Config) !*Self {
             if (cfg.size == 0) return error.InvalidPoolSize;
-            const private = cfg.path.len == 0 or std.mem.eql(u8, cfg.path, ":memory:");
+            // SQLite reads the path up to the first NUL.
+            const sqlite_path = std.mem.sliceTo(cfg.path, 0);
+            const private = sqlite_path.len == 0 or std.mem.eql(u8, sqlite_path, ":memory:");
             if (private and cfg.size > 1) return error.PrivateDatabase;
 
             const slots = try cfg.gpa.alloc(Slot, cfg.size);
@@ -78,7 +80,8 @@ pub fn Pool(comptime Tables: type, comptime Statements: type) type {
             return self;
         }
 
-        /// Every slot must have been released.
+        /// Every slot must have been released and no task may still be in
+        /// `acquire`: cancel or join request tasks first.
         pub fn deinit(self: *Self) void {
             std.debug.assert(self.available == self.slots.len);
             for (self.slots) |*slot| close(slot);
@@ -100,6 +103,7 @@ pub fn Pool(comptime Tables: type, comptime Statements: type) type {
         pub fn release(self: *Self, io: Io, slot: *Slot) void {
             Database.debug_checks.assertIdle(slot.db.conn);
             self.mutex.lockUncancelable(io);
+            std.debug.assert(self.available < self.slots.len); // released twice
             self.free[self.available] = slot;
             self.available += 1;
             self.mutex.unlock(io);
