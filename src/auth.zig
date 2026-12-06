@@ -154,6 +154,8 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
 
         pub fn handleRegister(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
             const auth = ctx.auth;
+            // `readJsonPost` checks again; this one makes a bad Expect a 417
+            // even when registration is closed, as on the challenge GET.
             if (!try server.checkExpect(request)) return;
             if (!auth.config.allow_registration) return fail(request, .forbidden, "Registration closed");
             // Read before the body, which invalidates header strings.
@@ -897,11 +899,13 @@ fn parseAttestationObject(data: []const u8) error{ InvalidAttestationObject, Uns
     return auth_data orelse error.InvalidAttestationObject;
 }
 
-/// A CBOR text string; `cbor.matchString` also takes byte strings.
+/// A CBOR text string, which must be UTF-8; `cbor.matchString` also takes
+/// byte strings and doesn't check the encoding.
 fn readText(iter: *[]const u8) ?[]const u8 {
     const text_string = 3;
     if (iter.len == 0 or iter.*[0] >> 5 != text_string) return null;
-    return readBytes(iter);
+    const text = readBytes(iter) orelse return null;
+    return if (std.unicode.utf8ValidateSlice(text)) text else null;
 }
 
 test "attestation must be none with an empty statement" {
@@ -909,7 +913,7 @@ test "attestation must be none with an empty statement" {
     // {"fmt": "none", "attStmt": {}, "authData": h'0102'}
     const none = "\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x42\x01\x02";
     try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, try parseAttestationObject(none));
-    // An unknown key is skipped, whatever it holds.
+    // An unknown key is skipped with its value, if cbor can skip that value.
     try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, try parseAttestationObject("\xa4\x61x\x82\x81\x00\xa0" ++ none[1..]));
 
     // fmt "packed", with and without a statement.
@@ -928,11 +932,13 @@ test "attestation must be none with an empty statement" {
         "\xa4\x63fmt\x64none\x63fmt\x64none\x67attStmt\xa0\x68authData\x42\x01\x02",
         "\xa4\x63fmt\x64none\x67attStmt\xa0\x67attStmt\xa0\x68authData\x42\x01\x02",
         "\xa4\x63fmt\x64none\x67attStmt\xa0\x68authData\x42\x01\x02\x68authData\x42\x01\x02",
-        // fmt as bytes, a byte-string key, authData as text, an integer key.
+        // fmt as bytes, a byte-string key, authData as text, an integer key,
+        // a key that isn't UTF-8.
         "\xa3\x63fmt\x44none\x67attStmt\xa0\x68authData\x42\x01\x02",
         "\xa3\x43fmt\x64none\x67attStmt\xa0\x68authData\x42\x01\x02",
         "\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x62\x01\x02",
         "\xa4\x01\x00\x63fmt\x64none\x67attStmt\xa0\x68authData\x42\x01\x02",
+        "\xa4\x61\xff\x00\x63fmt\x64none\x67attStmt\xa0\x68authData\x42\x01\x02",
         // Trailing data, a map ending at attStmt's value, and truncated authData.
         none ++ "\xf6",
         "\xa3\x63fmt\x64none\x68authData\x42\x01\x02\x67attStmt",
