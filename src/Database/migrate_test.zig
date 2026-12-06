@@ -518,3 +518,31 @@ test "migrate's rebuild name never matches one the new definition uses" {
     defer target.deinit();
     try t.expectEqualStrings("item_X_X", target.text(0));
 }
+
+test "migrate refuses a declared key into a dropped full-text index's storage" {
+    const conn = openMemory();
+    defer conn.close();
+    try conn.execNoArgs(
+        \\CREATE VIRTUAL TABLE docs USING fts5(body);
+        \\CREATE TABLE item (id INTEGER PRIMARY KEY, ref INTEGER);
+    );
+    const NewTables = struct {
+        pub const item: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS item (id INTEGER PRIMARY KEY, ref INTEGER REFERENCES docs_data(id))" };
+    };
+    try t.expectError(error.DanglingForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
+    try t.expect(tableExists(conn, "docs") and tableExists(conn, "docs_data"));
+}
+
+test "migrate sees keys a temporary table of the same name hides" {
+    const conn = openMemory();
+    defer conn.close();
+    try conn.execNoArgs(
+        \\CREATE TABLE old_parent (id INTEGER PRIMARY KEY);
+        \\CREATE TABLE _litestream_child (id INTEGER PRIMARY KEY, ref INTEGER REFERENCES old_parent(id));
+        \\INSERT INTO old_parent (id) VALUES (1);
+        \\INSERT INTO _litestream_child (id, ref) VALUES (1, 1);
+        \\CREATE TEMP TABLE _litestream_child (id INTEGER PRIMARY KEY);
+    );
+    try t.expectError(error.DanglingForeignKey, migrate.migrateSchema(struct {}, t.allocator, conn));
+    try t.expect(tableExists(conn, "old_parent"));
+}
