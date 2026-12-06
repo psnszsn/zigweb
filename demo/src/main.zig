@@ -129,7 +129,7 @@ fn accept(io: Io, stream: net.Stream, web_dir: Io.Dir, srv: *const Server) void 
             else => return,
         };
         srv.watchdog.extend(io, &watched, request_timeout);
-        serveRequest(&request, io, web_dir, srv) catch return;
+        serveRequest(&request, io, web_dir, srv, &watched) catch return;
         srv.watchdog.extend(io, &watched, idle_timeout);
     }
 }
@@ -151,7 +151,7 @@ pub const Target = struct {
     }
 };
 
-fn serveRequest(request: *std.http.Server.Request, io: Io, web_dir: Io.Dir, srv: *const Server) !void {
+fn serveRequest(request: *std.http.Server.Request, io: Io, web_dir: Io.Dir, srv: *const Server, watched: *const Watchdog.Entry) !void {
     const t = Target.parse(request.head.target);
     if (!try zigweb.server.checkExpect(request)) return;
 
@@ -163,6 +163,9 @@ fn serveRequest(request: *std.http.Server.Request, io: Io, web_dir: Io.Dir, srv:
 
     const slot = try srv.pool.acquire(io);
     defer srv.pool.release(io, slot);
+    // Timed out while waiting for the slot: the socket is already shut
+    // down, so don't run the handler (or its writes) for nobody.
+    if (watched.expired(io)) return error.Timeout;
     const app: App = .{
         .auth = srv.auth,
         .db = slot.db,
