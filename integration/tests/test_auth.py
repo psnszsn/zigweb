@@ -157,3 +157,22 @@ def test_signed_in_truncated_body_does_not_crash(auth_page):
 
     page.goto(BASE_URL + "/")
     expect(page.locator('a[href="/notes"]')).to_be_visible()
+
+
+def test_signed_in_unframed_post_gets_a_response(auth_page):
+    # No Content-Length or Transfer-Encoding: std would read the body until
+    # the client closes, so the handler must answer without waiting for it.
+    session = sign_in(auth_page)
+
+    url = urllib.parse.urlsplit(BASE_URL)
+    with socket.create_connection((url.hostname, url.port), timeout=5) as sock:
+        sock.sendall(
+            f"POST /notes/add HTTP/1.1\r\nHost: {url.netloc}\r\n"
+            f"Cookie: session={session}\r\n\r\n".encode()
+        )
+        received = b""
+        while b"\r\n\r\n" not in received:
+            data = sock.recv(4096)
+            assert data, received
+            received += data
+    assert received.startswith(b"HTTP/1.1 411 "), received
