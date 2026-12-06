@@ -56,7 +56,7 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
 
         changes_made = true;
         log.info("Recreating virtual table '{s}' (SQL changed)", .{name});
-        try dropTable(conn, name);
+        try dropTable(arena, conn, name);
         conn.execNoArgs(pristine_sql) catch return error.CreateTableFailed;
     }
 
@@ -84,33 +84,41 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
     }
 
     // Removed tables (in db but not in pristine), dropped in one
-    // transaction. DROP TABLE deletes the rows first, so with foreign keys
-    // on, ON DELETE actions run and a kept row still pointing into a
-    // dropped table fails the drop, as checked immediately. Each removed
-    // table goes only once no other removed table references it, so
-    // children don't block their removed parents. Before committing, no
-    // kept table may still declare a foreign key into a table just
-    // dropped, rows or not, unless it is rebuilt below; declared keys were
-    // checked up front (`checkForeignKeyTargets`). The write lock covers
-    // drops and checks.
+    // transaction with foreign keys off, so they go in any order and run
+    // no ON DELETE actions. That is safe because, before committing, no
+    // kept table may be left with a foreign key into a table just dropped
+    // (shadow tables of a dropped virtual table included), unless it is
+    // rebuilt below with no value in that key; declared keys were checked
+    // up front (`checkForeignKeyTargets`). So the drops touch only
+    // discarded rows, and a kept row that still points into a removed
+    // table refuses the migration, whatever its ON DELETE action. The write
+    // lock covers the drops and the check.
     if (hasRemovedTables(&db_tables, &pristine_tables)) {
         changes_made = true;
+        const foreign_keys = try foreignKeysOn(conn);
+        conn.execNoArgs("PRAGMA foreign_keys=OFF") catch return error.MigrateFailed;
+        defer if (foreign_keys) conn.execNoArgs("PRAGMA foreign_keys=ON") catch {};
         conn.execNoArgs("BEGIN IMMEDIATE") catch return error.MigrateFailed;
         errdefer conn.rollback();
         const before = try tableNames(arena, conn);
-        for (try childrenFirst(arena, conn, &db_tables, &pristine_tables)) |name| {
+        for (db_tables.keys()) |name| {
+            if (pristine_tables.contains(name)) continue;
             log.info("Dropping table '{s}'", .{name});
-            dropTable(conn, name) catch |err| {
+            dropTable(arena, conn, name) catch |err| {
                 log.warn("dropping table '{s}' failed: {s}", .{ name, conn.lastError() });
                 return err;
             };
         }
         var dangling = false;
         for (try tableNames(arena, conn)) |name| {
-            if (rebuiltLater(tables_to_migrate[0..migrate_count], name)) continue;
+            const rebuilt = rebuiltLater(tables_to_migrate[0..migrate_count], name);
             for (try foreignKeyList(arena, conn, name)) |fk| {
                 if (!containsIgnoreCase(before, fk.table) or try tableExists(conn, fk.table)) continue;
-                log.warn("table '{s}' references '{s}', which is being dropped", .{ name, fk.table });
+                if (!rebuilt) {
+                    log.warn("table '{s}' references '{s}', which is being dropped", .{ name, fk.table });
+                } else if (try hasValue(arena, conn, name, fk.from)) {
+                    log.warn("rows of '{s}' still reference '{s}', which is being dropped", .{ name, fk.table });
+                } else continue;
                 dangling = true;
             }
         }
@@ -200,7 +208,7 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
             conn.execNoArgs(transfer_query) catch return error.MigrateFailed;
 
             // Step 6: Drop the old table X
-            try dropTable(conn, table_name);
+            try dropTable(arena, conn, table_name);
 
             // Step 7: Rename new_X to X
             const rename_query = try std.fmt.allocPrintSentinel(arena, "ALTER TABLE {s} RENAME TO {s}", .{
@@ -392,8 +400,7 @@ fn getSchemaEntries(arena: Allocator, conn: zqlite.Conn, schema_type: []const u8
 }
 
 fn tableInfo(arena: Allocator, conn: zqlite.Conn, table_name: []const u8) !TableInfo {
-    const quoted = try std.mem.replaceOwned(u8, arena, table_name, "\"", "\"\"");
-    const query = try std.fmt.allocPrintSentinel(arena, "PRAGMA table_info(\"{s}\")", .{quoted}, 0);
+    const query = try std.fmt.allocPrintSentinel(arena, "PRAGMA table_info({s})", .{try quoteIdent(arena, table_name)}, 0);
 
     var rows = try conn.rows(query, .{});
     defer rows.deinit();
@@ -514,8 +521,7 @@ fn getAllViewsReferencing(arena: Allocator, conn: zqlite.Conn, table_name: []con
 // -- Comparison helpers --
 
 fn foreignKeyList(arena: Allocator, conn: zqlite.Conn, table_name: []const u8) ![]ForeignKey {
-    const quoted = try std.mem.replaceOwned(u8, arena, table_name, "\"", "\"\"");
-    const query = try std.fmt.allocPrintSentinel(arena, "PRAGMA foreign_key_list(\"{s}\")", .{quoted}, 0);
+    const query = try std.fmt.allocPrintSentinel(arena, "PRAGMA foreign_key_list({s})", .{try quoteIdent(arena, table_name)}, 0);
 
     var rows = try conn.rows(query, .{});
     defer rows.deinit();
@@ -684,39 +690,19 @@ fn checkForeignKeyTargets(arena: Allocator, pristine: zqlite.Conn, pristine_tabl
     if (dangling) return error.DanglingForeignKey;
 }
 
-/// The tables in `db_tables` but not `pristine_tables`, each after every
-/// other one that references it. Tables in a reference cycle keep their
-/// order, and dropping them fails as it would have in any order.
-fn childrenFirst(arena: Allocator, conn: zqlite.Conn, db_tables: *const StringMap, pristine_tables: *const StringMap) ![]const []const u8 {
-    var remaining: std.ArrayList(Removed) = .empty;
-    for (db_tables.keys()) |name| {
-        if (pristine_tables.contains(name)) continue;
-        try remaining.append(arena, .{ .name = name, .targets = try foreignKeyList(arena, conn, name) });
-    }
-    var order: std.ArrayList([]const u8) = .empty;
-    while (remaining.items.len > 0) {
-        var next: usize = 0; // a cycle: keep the order
-        for (0..remaining.items.len) |i| {
-            if (!referencedByOthers(remaining.items, i)) {
-                next = i;
-                break;
-            }
-        }
-        try order.append(arena, remaining.orderedRemove(next).name);
-    }
-    return order.items;
+/// Whether any row of `table` has a value in `column`.
+fn hasValue(arena: Allocator, conn: zqlite.Conn, table: []const u8, column: []const u8) !bool {
+    const query = try std.fmt.allocPrintSentinel(arena, "SELECT 1 FROM {s} WHERE {s} IS NOT NULL LIMIT 1", .{
+        try quoteIdent(arena, table), try quoteIdent(arena, column),
+    }, 0);
+    const row = conn.row(query, .{}) catch return error.MigrateFailed;
+    const r = row orelse return false;
+    r.deinit();
+    return true;
 }
 
-const Removed = struct { name: []const u8, targets: []const ForeignKey };
-
-fn referencedByOthers(tables_: []const Removed, index: usize) bool {
-    for (tables_, 0..) |other, i| {
-        if (i == index) continue;
-        for (other.targets) |fk| {
-            if (std.ascii.eqlIgnoreCase(fk.table, tables_[index].name)) return true;
-        }
-    }
-    return false;
+fn quoteIdent(arena: Allocator, name: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "\"{s}\"", .{try std.mem.replaceOwned(u8, arena, name, "\"", "\"\"")});
 }
 
 fn hasRemovedTables(db_tables: *const StringMap, pristine_tables: *const StringMap) bool {
@@ -741,9 +727,8 @@ fn tableExists(conn: zqlite.Conn, name: []const u8) !bool {
     return true;
 }
 
-fn dropTable(conn: zqlite.Conn, name: []const u8) !void {
-    var buf: [256]u8 = undefined;
-    const sql = std.fmt.bufPrintSentinel(&buf, "DROP TABLE {s}", .{name}, 0) catch return error.BufOverflow;
+fn dropTable(arena: Allocator, conn: zqlite.Conn, name: []const u8) !void {
+    const sql = try std.fmt.allocPrintSentinel(arena, "DROP TABLE {s}", .{try quoteIdent(arena, name)}, 0);
     try conn.execNoArgs(sql);
 }
 

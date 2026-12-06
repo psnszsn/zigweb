@@ -236,12 +236,13 @@ test "migrate refuses to drop a parent that kept rows still reference" {
     );
 
     // The rows would outlive their parent, so the drop is refused and
-    // rolled back even though the declared tables no longer reference it.
+    // rolled back even though the declared tables no longer reference it:
+    // clear them, or drop the keys a release before the parent.
     const NewTables = struct {
         pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY, parent INTEGER)" };
         pub const b: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS b (id INTEGER PRIMARY KEY, parent INTEGER)" };
     };
-    try t.expectError(error.ConstraintForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
+    try t.expectError(error.DanglingForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
 
     try t.expect(tableExists(conn, "old_parent"));
     const count = (try conn.row("SELECT (SELECT count(*) FROM a WHERE parent = 1) + (SELECT count(*) FROM b WHERE parent = 1)", .{})).?;
@@ -249,7 +250,7 @@ test "migrate refuses to drop a parent that kept rows still reference" {
     try t.expectEqual(2, count.int(0));
 }
 
-test "migrate runs ON DELETE actions when dropping a parent" {
+test "migrate refuses to drop a parent kept rows reference, whatever their ON DELETE action" {
     const conn = openMemory();
     defer conn.close();
     conn.execNoArgs("PRAGMA foreign_keys = true") catch unreachable;
@@ -261,15 +262,19 @@ test "migrate runs ON DELETE actions when dropping a parent" {
         \\INSERT INTO new_parent (id) VALUES (7);
         \\INSERT INTO item (id, parent) VALUES (1, 7);
     );
-    // `item` moves to `new_parent`; its old 7 must not become new_parent's 7.
+    // `item` moves to `new_parent`; its old 7 must not become new_parent's 7,
+    // nor silently vanish.
     const NewTables = struct {
         pub const new_parent: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS new_parent (id INTEGER PRIMARY KEY)" };
         pub const item: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS item (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES new_parent(id) ON DELETE SET NULL)" };
     };
+    try t.expectError(error.DanglingForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
+    try t.expect(tableExists(conn, "old_parent"));
+
+    // Once the rows let go of it, the parent goes.
+    try conn.execNoArgs("UPDATE item SET parent = NULL");
     try migrate.migrateSchema(NewTables, t.allocator, conn);
-    const parent = (try conn.row("SELECT parent IS NULL FROM item WHERE id = 1", .{})).?;
-    defer parent.deinit();
-    try t.expectEqual(1, parent.int(0));
+    try t.expect(!tableExists(conn, "old_parent"));
 }
 
 test "migrate keeps declared keys into tables it doesn't manage" {
@@ -289,34 +294,22 @@ test "migrate keeps declared keys into tables it doesn't manage" {
     try t.expect(tableExists(conn, "_litestream_seq"));
 }
 
-test "migrate finishes dropping a parent on a retry after a failed rebuild" {
-    // With foreign keys off nothing stops the drop, so rows of tables
-    // rebuilt later may point into the dropped table meanwhile.
+test "migrate rebuilds tables whose rows point into an already dropped table" {
+    // As left by a run with foreign keys off that dropped `old_parent` and
+    // then failed: rows of tables rebuilt later still point into it.
     const conn = openMemory();
     defer conn.close();
     try conn.execNoArgs(
-        \\CREATE TABLE old_parent (id INTEGER PRIMARY KEY);
         \\CREATE TABLE a (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES old_parent(id));
         \\CREATE TABLE b (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES old_parent(id));
-        \\INSERT INTO old_parent (id) VALUES (7);
         \\INSERT INTO a (id, parent) VALUES (1, 7);
         \\INSERT INTO b (id, parent) VALUES (1, 7);
     );
-
-    // `a` gains a NOT NULL column with no default, so its rebuild fails
-    // after `old_parent` has been dropped.
-    const Broken = struct {
-        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY, parent INTEGER, x INTEGER NOT NULL)" };
+    const NewTables = struct {
+        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY, parent INTEGER, x INTEGER NOT NULL DEFAULT 0)" };
         pub const b: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS b (id INTEGER PRIMARY KEY, parent INTEGER)" };
     };
-    try t.expectError(error.MigrateFailed, migrate.migrateSchema(Broken, t.allocator, conn));
-    try t.expect(!tableExists(conn, "old_parent"));
-
-    const Fixed = struct {
-        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY, parent INTEGER, x INTEGER NOT NULL DEFAULT 0)" };
-        pub const b: tables.Table = Broken.b;
-    };
-    try migrate.migrateSchema(Fixed, t.allocator, conn);
+    try migrate.migrateSchema(NewTables, t.allocator, conn);
     const fks = (try conn.row("SELECT (SELECT count(*) FROM pragma_foreign_key_list('a')) + (SELECT count(*) FROM pragma_foreign_key_list('b'))", .{})).?;
     defer fks.deinit();
     try t.expectEqual(0, fks.int(0));
@@ -325,21 +318,20 @@ test "migrate finishes dropping a parent on a retry after a failed rebuild" {
 test "migrate's rebuild name never matches a dropped table's" {
     const conn = openMemory();
     defer conn.close();
-    // The parent is called what the rebuild of `a` would use by default.
+    // `b` still points into `a_X`, a table an earlier run dropped and the
+    // name the rebuild of `a` would use by default. Renaming that onto `a`
+    // would repoint `b`'s key at `a`, where 7 doesn't exist.
     try conn.execNoArgs(
-        \\CREATE TABLE a_X (id INTEGER PRIMARY KEY);
-        \\CREATE TABLE a (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES a_X(id));
+        \\CREATE TABLE a (id INTEGER PRIMARY KEY);
         \\CREATE TABLE b (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES a_X(id));
-        \\INSERT INTO a_X (id) VALUES (7);
-        \\INSERT INTO a (id, parent) VALUES (1, 7);
+        \\INSERT INTO a (id) VALUES (1);
         \\INSERT INTO b (id, parent) VALUES (1, 7);
     );
     const NewTables = struct {
-        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY, parent INTEGER)" };
+        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY, n INTEGER)" };
         pub const b: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS b (id INTEGER PRIMARY KEY, parent INTEGER)" };
     };
     try migrate.migrateSchema(NewTables, t.allocator, conn);
-    try t.expect(!tableExists(conn, "a_X"));
     try t.expect(tableExists(conn, "a") and tableExists(conn, "b"));
 }
 
@@ -358,7 +350,7 @@ test "migrate refuses to drop a table an unmanaged one references" {
     const NewTables = struct {
         pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY)" };
     };
-    try t.expectError(error.ConstraintForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
+    try t.expectError(error.DanglingForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
     try t.expect(tableExists(conn, "old_parent"));
 }
 
@@ -396,7 +388,7 @@ test "migrate refuses to drop a full-text index an unmanaged table references" {
     const NewTables = struct {
         pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY)" };
     };
-    try t.expectError(error.ConstraintForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
+    try t.expectError(error.DanglingForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
     try t.expect(tableExists(conn, "docs") and tableExists(conn, "docs_data"));
 }
 
@@ -502,9 +494,8 @@ test "migrate keeps ON DELETE RESTRICT when dropping a parent" {
     const NewTables = struct {
         pub const item: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS item (id INTEGER PRIMARY KEY, owner INTEGER, guard INTEGER)" };
     };
-    // Refused (SQLite reports RESTRICT as a trigger constraint), so the
-    // cascade on `owner` doesn't delete the row either.
-    if (migrate.migrateSchema(NewTables, t.allocator, conn)) |_| return error.TestUnexpectedResult else |_| {}
+    // Refused before any drop, so the cascade on `owner` can't delete it.
+    try t.expectError(error.DanglingForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
     const count = (try conn.row("SELECT count(*) FROM item", .{})).?;
     defer count.deinit();
     try t.expectEqual(1, count.int(0));
