@@ -365,7 +365,8 @@ test "pool acquire waiting on a full pool can be canceled" {
             error.ConcurrencyUnavailable => return error.SkipZigTest,
         };
         // Give the waiter time to block on the full pool rather than on the mutex.
-        try t.io.sleep(.fromMilliseconds(20), .awake);
+        // Not `try`: returning here would leave the waiter running.
+        t.io.sleep(.fromMilliseconds(20), .awake) catch {};
         if (waiter.cancel(t.io)) |slot| {
             pool.release(t.io, slot);
             return error.TestUnexpectedResult;
