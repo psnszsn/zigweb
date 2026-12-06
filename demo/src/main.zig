@@ -125,7 +125,9 @@ pub const Target = struct {
 
 fn serveRequest(request: *std.http.Server.Request, io: Io, web_dir: Io.Dir, app: *const App) !void {
     const t = Target.parse(request.head.target);
-    zigweb.server.normalizeEmptyBody(request);
+    if (!zigweb.server.validateBodyFraming(request)) {
+        return zigweb.server.respondAndClose(request, .bad_request, "Invalid body framing");
+    }
     const auth_ctx: zigweb.Auth.Ctx = .{ .auth = app.auth, .db = app.db.*, .qs = app.auth_qs };
 
     // ── Public routes ────────────────────────────────────────────────

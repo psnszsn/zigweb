@@ -75,3 +75,18 @@ def test_session_persists_across_navigation(auth_page):
 
     # Still authenticated
     expect(page.locator('a[href="/notes"]')).to_be_visible()
+
+
+def test_cross_origin_logout_keeps_session(auth_page):
+    page = auth_page
+
+    page.click("#btn-register")
+    page.wait_for_selector("#btn-register", state="detached")
+    page.click("#btn-login")
+    page.wait_for_url(BASE_URL + "/")
+
+    resp = page.request.post(BASE_URL + "/auth/logout", headers={"Origin": "https://evil.example"})
+    assert resp.status == 403
+
+    page.goto(BASE_URL + "/notes")
+    page.wait_for_url(BASE_URL + "/notes")

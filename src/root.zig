@@ -16,6 +16,7 @@ test {
     _ = Database.debug_checks;
     _ = Auth;
     _ = Html;
+    _ = server;
     _ = Table;
     _ = query_parse;
     _ = date_range;

@@ -91,6 +91,7 @@ pub const Ctx = struct {
 
     pub fn handleRegisterChallenge(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
         const auth = ctx.auth;
+        if (!try checkExpect(request)) return;
         const challenge = try auth.issueChallenge(request, io) orelse return;
 
         var challenge_b64_buf: [64]u8 = undefined;
@@ -248,6 +249,7 @@ pub const Ctx = struct {
 
     pub fn handleLoginChallenge(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
         const auth = ctx.auth;
+        if (!try checkExpect(request)) return;
         const challenge = try auth.issueChallenge(request, io) orelse return;
 
         var challenge_b64_buf: [64]u8 = undefined;
@@ -451,7 +453,8 @@ pub const Ctx = struct {
     }
 
     pub fn handleLogout(ctx: Ctx, request: *std.http.Server.Request, _: Io) !void {
-        server.normalizeEmptyBody(request);
+        if (!server.validateBodyFraming(request)) return fail(request, .bad_request, "Invalid body framing");
+        if (!try checkExpect(request)) return;
         if (!ctx.auth.sameOrigin(request)) return fail(request, .forbidden, "Cross-origin request");
 
         const token = parseSessionToken(request);
@@ -468,8 +471,11 @@ pub const Ctx = struct {
         // domain-scoped session cookie survives logout.
         var cookie_buf: [cookie_buf_len]u8 = undefined;
         const cookie = ctx.auth.sessionCookie(&cookie_buf, "", 0);
+        // keep_alive = false: logout never reads its body, and draining a
+        // declared body that ends early trips an assert in std.http.
         try request.respond("", .{
             .status = .see_other,
+            .keep_alive = false,
             .extra_headers = &.{
                 .{ .name = "location", .value = "/" },
                 .{ .name = "set-cookie", .value = cookie },
@@ -496,10 +502,21 @@ pub const Ctx = struct {
 /// Error responses close the connection. The request body may be unread, and
 /// draining an arbitrarily large one just to reuse the connection isn't worth it.
 fn fail(request: *std.http.Server.Request, status: std.http.Status, msg: []const u8) !void {
-    // A final status may replace `100 Continue` (RFC 9110 §10.1.1). Without
-    // this, respond() refuses to answer an unrecognized expectation at all.
-    request.head.expect = null;
-    try request.respond(msg, .{ .status = status, .keep_alive = false });
+    try server.respondAndClose(request, status, msg);
+}
+
+/// Answers an unsupported `Expect` with 417 before the handler has side
+/// effects; respond() would otherwise drop the connection without a response.
+/// The one supported expectation, 100-continue, is matched case-insensitively
+/// (std.http compares it byte for byte). Returns false after responding.
+fn checkExpect(request: *std.http.Server.Request) !bool {
+    const expect = request.head.expect orelse return true;
+    if (std.ascii.eqlIgnoreCase(expect, "100-continue")) {
+        request.head.expect = "100-continue";
+        return true;
+    }
+    try fail(request, .expectation_failed, "Unsupported Expect header");
+    return false;
 }
 
 /// Generates a challenge and records it as pending. Returns null after
@@ -555,8 +572,12 @@ fn isJsonContentType(value: []const u8) bool {
 /// Checks a ceremony POST (same origin, JSON body) and reads its body.
 /// Returns null after responding with an error.
 fn readJsonPost(auth: *const Auth, request: *std.http.Server.Request, read_buf: []u8, body_buf: []u8) !?[]const u8 {
-    server.normalizeEmptyBody(request);
     // Header checks come first: reading the body invalidates header strings.
+    if (!server.validateBodyFraming(request)) {
+        try fail(request, .bad_request, "Invalid body framing");
+        return null;
+    }
+    if (!try checkExpect(request)) return null;
     if (!auth.sameOrigin(request)) {
         try fail(request, .forbidden, "Cross-origin request");
         return null;
@@ -567,6 +588,7 @@ fn readJsonPost(auth: *const Auth, request: *std.http.Server.Request, read_buf: 
         return null;
     }
 
+    // Chunked bodies are refused: a ceremony body is small and always sized.
     const len = request.head.content_length orelse {
         try fail(request, .length_required, "Content-Length required");
         return null;
@@ -576,11 +598,9 @@ fn readJsonPost(auth: *const Auth, request: *std.http.Server.Request, read_buf: 
         return null;
     }
     const n: usize = @intCast(len);
+    // checkExpect already refused anything but 100-continue.
     const reader = request.readerExpectContinue(read_buf) catch |err| switch (err) {
-        error.HttpExpectationFailed => {
-            try fail(request, .expectation_failed, "Unsupported Expect header");
-            return null;
-        },
+        error.HttpExpectationFailed => unreachable,
         error.WriteFailed => return error.WriteFailed,
     };
     reader.readSliceAll(body_buf[0..n]) catch {
@@ -599,12 +619,20 @@ fn sessionCookie(auth: *const Auth, buf: *[cookie_buf_len]u8, value: []const u8,
     return std.fmt.bufPrint(buf, "session={s}; HttpOnly; SameSite=Lax; Path=/; Max-Age={d}{s}{s}{s}", .{ value, max_age, secure, domain_attr, domain }) catch unreachable;
 }
 
+/// A DNS name: dot-separated labels of 1 to 63 letters, digits and inner
+/// hyphens. Browsers ignore a leading dot in `Domain`, so one is allowed.
 fn validCookieDomain(domain: []const u8) bool {
     if (domain.len == 0 or domain.len > max_cookie_domain_len) return false;
-    for (domain) |c| switch (c) {
-        'a'...'z', 'A'...'Z', '0'...'9', '-', '.' => {},
-        else => return false,
-    };
+    const name = if (domain[0] == '.') domain[1..] else domain;
+    var labels = std.mem.splitScalar(u8, name, '.');
+    while (labels.next()) |label| {
+        if (label.len == 0 or label.len > 63) return false;
+        if (label[0] == '-' or label[label.len - 1] == '-') return false;
+        for (label) |c| switch (c) {
+            'a'...'z', 'A'...'Z', '0'...'9', '-' => {},
+            else => return false,
+        };
+    }
     return true;
 }
 
@@ -801,19 +829,34 @@ test "init rejects cookie domains that would overflow or inject into Set-Cookie"
     var cfg = base;
     cfg.cookie_domain = "example.com; Path=/evil";
     try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, &mutex));
-    cfg.cookie_domain = "";
+    for ([_][]const u8{ "", "example..com", "example.com.", "-example.com", "example-.com", "." }) |bad| {
+        cfg.cookie_domain = bad;
+        try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, &mutex));
+    }
+    var long_label: [64]u8 = @splat('a');
+    cfg.cookie_domain = &long_label;
     try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, &mutex));
-    const too_long: [max_cookie_domain_len + 1]u8 = @splat('a');
+    const too_long = testDomain(max_cookie_domain_len + 1);
     cfg.cookie_domain = &too_long;
     try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, &mutex));
-    cfg.cookie_domain = "sub.example.com";
-    try auth.init(cfg, &mutex);
+    for ([_][]const u8{ "sub.example.com", ".example.com", "localhost", "a-b.example.com" }) |good| {
+        cfg.cookie_domain = good;
+        try auth.init(cfg, &mutex);
+    }
+}
+
+/// A valid multi-label domain of exactly `len` bytes: 63-byte labels joined by dots.
+fn testDomain(comptime len: usize) [len]u8 {
+    var d: [len]u8 = @splat('a');
+    var i: usize = 63;
+    while (i < len - 1) : (i += 64) d[i] = '.';
+    return d;
 }
 
 test "session cookie fits the longest accepted domain" {
     var mutex: Io.Mutex = .init;
     var auth: Auth = undefined;
-    const domain_buf: [max_cookie_domain_len]u8 = @splat('a');
+    const domain_buf = testDomain(max_cookie_domain_len);
     const domain: []const u8 = &domain_buf;
     try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x", .cookie_domain = domain }, &mutex);
 

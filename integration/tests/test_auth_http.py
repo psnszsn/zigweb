@@ -9,6 +9,7 @@ import http.client
 import json
 import os
 import secrets
+import socket
 import urllib.parse
 
 BASE_URL = os.environ.get("BASE_URL", "http://localhost:8080")
@@ -52,6 +53,36 @@ def request(method, path, body=None, headers=None):
         return resp.status, resp.read()
     finally:
         conn.close()
+
+
+def raw_exchange(*chunks, wait_for=None, until=None):
+    """Sends raw bytes and returns everything the server writes before it
+    closes the connection, or until `until` arrives. With `wait_for`, sends
+    the first chunk, reads until that marker arrives, then sends the rest."""
+    with socket.create_connection((_url.hostname, _url.port), timeout=5) as sock:
+        received = b""
+        sock.sendall(chunks[0])
+        if wait_for is not None:
+            while wait_for not in received:
+                data = sock.recv(4096)
+                assert data, f"closed before {wait_for!r}: {received!r}"
+                received += data
+        for chunk in chunks[1:]:
+            sock.sendall(chunk)
+        while True:
+            try:
+                data = sock.recv(4096)
+            except socket.timeout:
+                raise AssertionError(f"connection left open after: {received!r}")
+            if not data:
+                return received
+            received += data
+            if until is not None and until in received:
+                return received
+
+
+def status_lines(response: bytes):
+    return [line for line in response.split(b"\r\n") if line.startswith(b"HTTP/1.1 ")]
 
 
 def assert_alive():
@@ -110,30 +141,99 @@ def test_duplicate_credential_is_a_conflict_not_a_crash():
 
 def test_overlong_credential_id_is_rejected():
     status, body = json_post("/auth/register", forged_registration(secrets.token_bytes(1024)))
-    assert status == 400, body
+    assert (status, body) == (400, b"Invalid credential ID length")
     assert_alive()
 
 
-def test_expect_100_continue_is_honoured():
-    payload = forged_registration(secrets.token_bytes(16))
-    status, body = request(
-        "POST",
-        "/auth/register",
-        json.dumps(payload),
-        {"Content-Type": "application/json", "Origin": BASE_URL, "Expect": "100-continue"},
-    )
+def test_longest_credential_id_registers_and_reaches_login_verification():
+    cred_id = secrets.token_bytes(1023)
+    status, body = json_post("/auth/register", forged_registration(cred_id))
     assert status == 200, body
+
+    status, body = request("GET", "/auth/login-challenge")
+    challenge = json.loads(body)["challenge"]
+    client_data = json.dumps(
+        {"type": "webauthn.get", "challenge": challenge, "origin": BASE_URL}
+    ).encode()
+    auth_data = hashlib.sha256(RP_ID.encode()).digest() + bytes([0x01]) + bytes(4)
+    status, body = json_post("/auth/login", {
+        "id": b64url(cred_id),
+        "clientDataJSON": b64url(client_data),
+        "authenticatorData": b64url(auth_data),
+        "signature": b64url(b"not a DER signature"),
+    })
+    # Past the credential ID limit and on to signature parsing.
+    assert (status, body) == (400, b"Invalid signature format")
+
+
+def register_with_expect(expect: str):
+    body = json.dumps(forged_registration(secrets.token_bytes(16))).encode()
+    head = (
+        "POST /auth/register HTTP/1.1\r\n"
+        f"Host: {_url.netloc}\r\n"
+        f"Origin: {BASE_URL}\r\n"
+        "Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Expect: {expect}\r\n\r\n"
+    ).encode()
+    # The body goes out only once the interim response has arrived, as a
+    # waiting client would send it.
+    return raw_exchange(head, body, wait_for=b"\r\n\r\n", until=b'{"ok":true}')
+
+
+def test_expect_100_continue_is_honoured():
+    for expect in ("100-continue", "100-Continue"):
+        response = register_with_expect(expect)
+        assert status_lines(response) == [b"HTTP/1.1 100 Continue", b"HTTP/1.1 200 OK"], response
     assert_alive()
 
 
 def test_unsupported_expect_is_rejected():
-    status, _ = request(
-        "POST",
-        "/auth/login",
-        "{}",
-        {"Content-Type": "application/json", "Origin": BASE_URL, "Expect": "something-else"},
-    )
-    assert status == 417
+    for method, path, body in (
+        ("POST", "/auth/login", "{}"),
+        ("POST", "/auth/logout", ""),
+        ("GET", "/auth/login-challenge", None),
+        ("GET", "/auth/register-challenge", None),
+    ):
+        headers = {"Content-Type": "application/json", "Origin": BASE_URL, "Expect": "something-else"}
+        status, _ = request(method, path, body, headers)
+        assert status == 417, (method, path)
+    assert_alive()
+
+
+def test_error_after_reading_body_closes_connection():
+    # A complete, well-framed request that fails validation, followed by a
+    # second request on the same connection: only the first is answered.
+    first = (
+        "POST /auth/login HTTP/1.1\r\n"
+        f"Host: {_url.netloc}\r\nOrigin: {BASE_URL}\r\n"
+        "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+    ).encode()
+    second = f"GET /auth/login-challenge HTTP/1.1\r\nHost: {_url.netloc}\r\n\r\n".encode()
+    response = raw_exchange(first + second)
+    assert status_lines(response) == [b"HTTP/1.1 400 Bad Request"], response
+
+
+def test_non_chunked_transfer_encoding_is_not_smuggled():
+    # std.http treats this as unframed; the body must not run as a request.
+    smuggled = f"GET /auth/login-challenge HTTP/1.1\r\nHost: {_url.netloc}\r\n\r\n"
+    for path in ("/auth/logout", "/auth/login", "/notes"):
+        raw = (
+            f"POST {path} HTTP/1.1\r\nHost: {_url.netloc}\r\nOrigin: {BASE_URL}\r\n"
+            f"Content-Type: application/json\r\nTransfer-Encoding: gzip\r\n\r\n{smuggled}"
+        ).encode()
+        response = raw_exchange(raw)
+        assert status_lines(response) == [b"HTTP/1.1 400 Bad Request"], (path, response)
+    assert_alive()
+
+
+def test_conflicting_framing_is_rejected():
+    raw = (
+        f"POST /auth/login HTTP/1.1\r\nHost: {_url.netloc}\r\nOrigin: {BASE_URL}\r\n"
+        "Content-Type: application/json\r\nContent-Length: 2\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"
+    ).encode()
+    assert status_lines(raw_exchange(raw)) == [b"HTTP/1.1 400 Bad Request"]
     assert_alive()
 
 
