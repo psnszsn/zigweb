@@ -65,19 +65,22 @@ pub const Timeouts = struct {
 };
 
 /// An HTTP server connection whose socket reads and writes fail once the
-/// current phase's deadline (see `Timeouts`) passes, even if the socket is
-/// ready. The handler sees `error.ReadFailed` or `error.WriteFailed`, and
-/// the caller then closes the stream. A handler that catches a body read
-/// failure may still respond, within the response deadline.
+/// current phase's deadline (see `Timeouts`) passes: one started after it
+/// fails even if the socket is ready. The handler sees `error.ReadFailed`
+/// or `error.WriteFailed`, and the caller then closes the stream. A failure
+/// can also be absorbed: std's `respond` drains an unread body, and on a
+/// timeout there it only drops keep-alive, so check `err` or the reader
+/// state rather than relying on an error. A handler that catches a body
+/// read failure may still respond, within the response deadline.
 /// Self-referential, so it MUST be initialized in place via
 /// `init(&self, ...)`.
 ///
 /// A read returns by the deadline. A write waits, until the deadline, for
-/// the socket to report room, and then blocks until it is queued. Writes
-/// are capped at `max_write` bytes, which usually fits in the room the
-/// socket reported, but that isn't guaranteed: if it doesn't fit and the
-/// client has stopped reading, that one write blocks past the deadline
-/// until the client reads again or the connection drops.
+/// the socket to report room, and then blocks until it is queued. Each
+/// socket write is capped at `max_write` bytes, which usually fits in the
+/// room the socket reported, but that isn't guaranteed: if it doesn't fit
+/// and the client has stopped reading, that one write blocks past the
+/// deadline until the client reads again or the connection drops.
 ///
 /// Needs `std.Io.Threaded` on POSIX. In Zig 0.17, `Io.Threaded` on Windows
 /// fails each read and write with `error.ConcurrencyUnavailable`, and
@@ -143,7 +146,9 @@ pub const Connection = struct {
         // writableVector may append the reader's own buffer after `data`:
         // leave a slot for it.
         var iovecs: [8][]u8 = undefined;
-        const dest_n, const data_size = try r.writableVector(&iovecs, data[0..@min(data.len, iovecs.len - 1)]);
+        // An empty `data[0]` means: read into the reader's own buffer.
+        const dest = if (data[0].len == 0) data[0..1] else data[0..@min(data.len, iovecs.len - 1)];
+        const dest_n, const data_size = try r.writableVector(&iovecs, dest);
         const result = c.operate(.{ .net_read = .{
             .socket_handle = c.stream.socket.handle,
             .data = iovecs[0..dest_n],
@@ -157,37 +162,52 @@ pub const Connection = struct {
         return n;
     }
 
+    /// Sends the buffer and all of `data` before returning, in socket
+    /// writes of at most `max_write` bytes. The Io.Writer contract allows
+    /// returning early, but std's writeSplatHeaderLimitFinish (behind
+    /// std.http's body writers) then sends later slices before the rest of
+    /// earlier ones.
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const c: *Connection = @alignCast(@fieldParentPtr("writer", w));
-        const buffered = w.buffered();
-        const header = buffered[0..@min(buffered.len, max_write)];
-        // After the buffer, at most one slice of `data`, capped to what's
-        // left of `max_write`.
-        const budget = max_write - header.len;
-        var part: []const u8 = "";
-        var reps: usize = 1;
-        if (header.len == buffered.len and budget > 0) {
-            for (data[0 .. data.len - 1]) |d| {
-                if (d.len != 0) {
-                    part = d[0..@min(d.len, budget)];
-                    break;
-                }
-            } else if (splat != 0) {
-                const pattern = data[data.len - 1];
-                if (pattern.len <= budget) {
-                    part = pattern;
-                    reps = @min(splat, budget / @max(pattern.len, 1));
-                } else part = pattern[0..budget];
+        while (w.end != 0) _ = w.consume(try c.send(w.buffer[0..@min(w.end, max_write)], 1));
+        var total: usize = 0;
+        for (data[0 .. data.len - 1]) |bytes| {
+            try c.sendAll(bytes);
+            total += bytes.len;
+        }
+        const pattern = data[data.len - 1];
+        if (pattern.len == 0) return total;
+        var left = splat;
+        while (left > 0) {
+            if (pattern.len > max_write) {
+                try c.sendAll(pattern);
+                left -= 1;
+                continue;
+            }
+            const n = try c.send(pattern, @min(left, max_write / pattern.len));
+            left -= n / pattern.len;
+            if (n % pattern.len != 0) {
+                try c.sendAll(pattern[n % pattern.len ..]);
+                left -= 1;
             }
         }
+        return total + pattern.len * splat;
+    }
+
+    fn sendAll(c: *Connection, bytes: []const u8) Io.Writer.Error!void {
+        var i: usize = 0;
+        while (i < bytes.len) i += try c.send(bytes[i..][0..@min(bytes.len - i, max_write)], 1);
+    }
+
+    /// One socket write of `bytes` repeated `reps` times. Returns how many
+    /// bytes it sent.
+    fn send(c: *Connection, bytes: []const u8, reps: usize) Io.Writer.Error!usize {
         const result = c.operate(.{ .net_write = .{
             .socket_handle = c.stream.socket.handle,
-            .header = header,
-            .data = &.{part},
+            .data = &.{bytes},
             .splat = reps,
         } }, c.write_deadline) catch |err| return c.fail(err, error.WriteFailed);
-        const n = result.net_write catch |err| return c.fail(err, error.WriteFailed);
-        return w.consume(n);
+        return result.net_write catch |err| return c.fail(err, error.WriteFailed);
     }
 
     /// `Io.operateTimeout`, except that once the deadline has passed it
@@ -439,6 +459,8 @@ test "keepAliveOverUnreadBody closes over a partly read body" {
 
 /// A connected loopback pair: `.client` and `.server` streams.
 fn testStreams(io: Io) !struct { client: Io.net.Stream, server: Io.net.Stream } {
+    // See `Connection`: Io.Threaded has no timed socket operations there.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try address.listen(io, .{});
     defer listener.deinit(io);
@@ -644,4 +666,33 @@ test "Connection writes the exact bytes through its capped drain" {
         try writing.await(io);
         try std.testing.expectEqualSlices(u8, expected.items, got);
     }
+}
+
+test "Connection keeps order through std.http's vectored body writes" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const s = try testStreams(io);
+    defer s.client.close(io);
+    defer s.server.close(io);
+
+    var recv_buf: [1024]u8 = undefined;
+    var conn: Connection = undefined;
+    conn.init(io, s.server, .{}, &recv_buf, &.{});
+
+    var client_writer = s.client.writer(io, &.{});
+    try client_writer.interface.writeAll("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    var request = try conn.receiveHead();
+
+    // std's writeSplatHeaderLimitFinish drains slices eight at a time.
+    var parts = [_][]const u8{ "A", "B", "C", "D", "E", "F", "G", "H", "I", "J" };
+    var body = try request.respondStreaming(&.{}, .{ .content_length = parts.len });
+    try body.writer.writeVecAll(&parts);
+    try body.end();
+    try s.server.shutdown(io, .send);
+
+    var client_buf: [4096]u8 = undefined;
+    var client_reader = s.client.reader(io, &client_buf);
+    const got = try client_reader.interface.allocRemaining(gpa, .unlimited);
+    defer gpa.free(got);
+    try std.testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nABCDEFGHIJ"));
 }
