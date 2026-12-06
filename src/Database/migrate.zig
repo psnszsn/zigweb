@@ -65,12 +65,9 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
     // meanwhile, or dropping a table that another removed table still
     // references would fail (DROP TABLE deletes its rows first). Kept
     // tables reference only kept ones (`checkForeignKeyTargets`).
+    var dropped: std.ArrayList([]const u8) = .empty;
     {
-        const foreign_keys = blk: {
-            const row = (conn.row("PRAGMA foreign_keys", .{}) catch return error.MigrateFailed) orelse return error.MigrateFailed;
-            defer row.deinit();
-            break :blk row.int(0) != 0;
-        };
+        const foreign_keys = try foreignKeysOn(conn);
         conn.execNoArgs("PRAGMA foreign_keys=OFF") catch return error.MigrateFailed;
         defer if (foreign_keys) conn.execNoArgs("PRAGMA foreign_keys=ON") catch {};
         for (db_tables.keys()) |name| {
@@ -78,6 +75,7 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
                 changes_made = true;
                 log.info("Dropping table '{s}'", .{name});
                 try dropTable(conn, name);
+                try dropped.append(arena, name);
             }
         }
     }
@@ -133,8 +131,9 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
         }
 
         // Step 1: Disable foreign key constraints
+        const foreign_keys = try foreignKeysOn(conn);
         conn.execNoArgs("PRAGMA foreign_keys=OFF") catch return error.MigrateFailed;
-        defer conn.execNoArgs("PRAGMA foreign_keys=ON") catch {};
+        defer if (foreign_keys) conn.execNoArgs("PRAGMA foreign_keys=ON") catch {};
 
         // Step 2: Start a transaction. IMMEDIATE: step 3 reads the schema
         // before anything is written, and a deferred transaction could not
@@ -235,13 +234,18 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
                 remaining = remaining[0..kept];
             }
 
-            // Step 10: Verify foreign key constraints
+            // Step 10: Verify foreign key constraints. Rows pointing into a
+            // table dropped above belong to kept tables still awaiting their
+            // rebuild: `checkForeignKeyTargets` means each one's declared
+            // keys differ from its stored ones, so it is in this loop too.
             var fk_rows = conn.rows("PRAGMA foreign_key_check", .{}) catch return error.MigrateFailed;
             defer fk_rows.deinit();
-            if (fk_rows.next()) |row| {
+            while (fk_rows.next()) |row| {
+                if (containsIgnoreCase(dropped.items, row.text(2))) continue;
                 log.err("foreign key violation: table '{s}', rowid {}", .{ row.text(0), row.int(1) });
                 return error.ForeignKeyViolation;
             }
+            if (fk_rows.err) |err| return err;
         }
 
         // Step 11: Commit the transaction
@@ -603,6 +607,17 @@ fn setIntersection(arena: Allocator, lhs: *const TableInfo, rhs: *const TableInf
 }
 
 // -- DDL helpers --
+
+fn foreignKeysOn(conn: zqlite.Conn) !bool {
+    const row = (conn.row("PRAGMA foreign_keys", .{}) catch return error.MigrateFailed) orelse return error.MigrateFailed;
+    defer row.deinit();
+    return row.int(0) != 0;
+}
+
+fn containsIgnoreCase(names: []const []const u8, name: []const u8) bool {
+    for (names) |n| if (std.ascii.eqlIgnoreCase(n, name)) return true;
+    return false;
+}
 
 /// Fails if a table in `db` has a foreign key into a table `db` lacks.
 fn checkForeignKeyTargets(db: zqlite.Conn) !void {
