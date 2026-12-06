@@ -11,27 +11,34 @@ pub const debug_checks = @import("Database/debug_checks.zig");
 
 conn: zqlite.Conn,
 
+pub const Pool = @import("Database/pool.zig").Pool;
+
+pub const open_flags = zqlite.OpenFlags.Create | zqlite.OpenFlags.ReadWrite | zqlite.OpenFlags.EXResCode;
+
 /// Open the database and set pragmas. Does not create tables or run migrations.
 /// Use `init` for a full setup that also creates tables and migrates.
 pub fn open(db_path: [:0]const u8) Database {
-    var conn = zqlite.open(db_path, zqlite.OpenFlags.Create | zqlite.OpenFlags.ReadWrite | zqlite.OpenFlags.EXResCode) catch |err| {
+    var conn = zqlite.open(db_path, open_flags) catch |err| {
         std.debug.print("error opening database: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
     errdefer conn.close();
 
     const db: Database = .{ .conn = conn };
-    debug_checks.install(conn);
+    configure(conn) catch db.fatal(@src());
+    return db;
+}
 
-    conn.execNoArgs(
+/// Installs the Debug checks and sets the pragmas every connection needs.
+pub fn configure(conn: zqlite.Conn) !void {
+    debug_checks.install(conn);
+    try conn.execNoArgs(
         \\PRAGMA foreign_keys = true;
         \\PRAGMA journal_mode = WAL;
         \\PRAGMA synchronous = NORMAL;
         \\PRAGMA temp_store = memory;
         \\PRAGMA busy_timeout = 5000;
-    ) catch db.fatal(@src());
-
-    return db;
+    );
 }
 
 /// Open the database, create tables from the given Tables type, and run migrations.

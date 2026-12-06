@@ -16,6 +16,14 @@ def browser():
 @pytest.fixture
 def auth_page(browser):
     """Page with a virtual WebAuthn authenticator attached."""
+    page = new_auth_page(browser)
+    yield page
+    page.context.close()
+
+
+def new_auth_page(browser):
+    """A page in its own browser context, with a virtual WebAuthn
+    authenticator attached. The caller closes `page.context`."""
     context = browser.new_context()
     page = context.new_page()
 
@@ -38,7 +46,4 @@ def auth_page(browser):
     page.auth_cdp = client
     page.auth_id = result["authenticatorId"]
     page.goto(BASE_URL)
-
-    yield page
-
-    context.close()
+    return page

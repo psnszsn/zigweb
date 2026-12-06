@@ -167,7 +167,7 @@ pub fn renderTableRegion(h: Html, qp: QueryParams) !void {
     var status_buf: [128]u8 = undefined;
     const status_json = Table.choiceToJsonArray(&status_buf, qp.status);
 
-    var rows = h.app.qs.notes_list_filtered.run(@src(), h.app.db.*, .{
+    var rows = h.app.qs.notes_list_filtered.run(@src(), h.app.db, .{
         .credential = credential,
         .status = status_json,
         .category = qp.category,
@@ -179,7 +179,7 @@ pub fn renderTableRegion(h: Html, qp: QueryParams) !void {
     });
     defer rows.deinit();
 
-    const count_row = h.app.qs.notes_count_filtered.run(@src(), h.app.db.*, .{
+    const count_row = h.app.qs.notes_count_filtered.run(@src(), h.app.db, .{
         .credential = credential,
         .status = status_json,
         .category = qp.category,
@@ -246,7 +246,7 @@ pub fn handle_request(
             if (std.mem.startsWith(u8, t.path, "/notes/") and std.mem.endsWith(u8, t.path, "/toggle")) {
                 const id_str = t.path["/notes/".len .. t.path.len - "/toggle".len];
                 const id = std.fmt.parseInt(i64, id_str, 10) catch return zigweb.server.notFound(request);
-                try app.qs.toggle_note_status.run(@src(), app.db.*, .{ session, id });
+                try app.qs.toggle_note_status.run(@src(), app.db, .{ session, id });
                 return renderRegion(request, app, session, qp);
             }
         },
@@ -274,7 +274,7 @@ fn renderRegion(
 }
 
 fn handleExport(request: *std.http.Server.Request, app: *const App, session: i64) !void {
-    var rows = app.qs.notes_list_filtered.run(@src(), app.db.*, .{
+    var rows = app.qs.notes_list_filtered.run(@src(), app.db, .{
         .credential = session,
         .status = null,
         .category = null,
@@ -350,7 +350,7 @@ fn handleAdd(request: *std.http.Server.Request, app: *const App, session: i64) !
     }
 
     const category: []const u8 = if (category_seen) category_w.buffered() else "general";
-    try app.qs.insert_note.run(@src(), app.db.*, .{ session, content_w.buffered(), category });
+    try app.qs.insert_note.run(@src(), app.db, .{ session, content_w.buffered(), category });
     try zigweb.server.redirect(request, "/notes");
 }
 

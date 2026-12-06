@@ -1,7 +1,11 @@
+import http.client
 import os
 import socket
+import threading
 import urllib.parse
 from playwright.sync_api import expect
+
+from conftest import new_auth_page
 
 BASE_URL = os.environ.get("BASE_URL", "http://localhost:8080")
 
@@ -176,3 +180,60 @@ def test_signed_in_unframed_post_gets_a_response(auth_page):
             assert data, received
             received += data
     assert received.startswith(b"HTTP/1.1 411 "), received
+
+
+def test_concurrent_requests_never_cross_users(browser):
+    # Concurrent requests each use their own pooled connection and prepared
+    # statements. Sharing one let a request read another's bound session
+    # (serving one user's notes to another) and eventually crash the server.
+    url = urllib.parse.urlsplit(BASE_URL)
+    users = {}
+    for name in ("alice", "bob"):
+        page = new_auth_page(browser)
+        try:
+            session = sign_in(page)
+        finally:
+            page.context.close()
+        note = f"{name}-{session[:8]}"
+        conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+        conn.request(
+            "POST",
+            "/notes/add",
+            f"content={note}",
+            {"Cookie": f"session={session}", "Content-Type": "application/x-www-form-urlencoded"},
+        )
+        assert conn.getresponse().status == 303
+        conn.close()
+        users[name] = (session, note)
+
+    failures = []
+    lock = threading.Lock()
+
+    def fetch(name, other):
+        session, mine = users[name]
+        theirs = users[other][1]
+        for _ in range(100):
+            conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+            try:
+                conn.request("GET", "/notes", headers={"Cookie": f"session={session}"})
+                resp = conn.getresponse()
+                body = resp.read().decode()
+            except OSError as err:
+                with lock:
+                    failures.append((name, repr(err)))
+                return
+            finally:
+                conn.close()
+            if resp.status != 200 or mine not in body or theirs in body:
+                with lock:
+                    failures.append((name, resp.status, theirs in body))
+
+    threads = [
+        threading.Thread(target=fetch, args=pair)
+        for pair in [("alice", "bob"), ("bob", "alice")] * 12
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not failures, failures[:5]
