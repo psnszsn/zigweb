@@ -124,7 +124,8 @@ fn serveFileInner(request: *std.http.Server.Request, io: Io, dir: Io.Dir, path: 
 /// explicit. std.http's parser is lenient here, and any framing it reads
 /// differently from a proxy in front, or reads but then doesn't consume, can
 /// turn a body into a second request. Call it before reading the body: it
-/// reads header strings.
+/// reads header strings, and a handler that reads a body it didn't validate
+/// is beyond what the response helpers can check afterwards.
 ///
 /// Returns false, to be answered with `respondAndClose(.bad_request)`, for:
 /// - a bare CR or LF in the head. std.http splits header lines on CRLF only, so
@@ -207,7 +208,8 @@ pub fn checkExpect(request: *std.http.Server.Request) !bool {
 
 /// Decides keep-alive for a response sent while the request body may be
 /// unread. Every response helper here applies it; pass it as `keep_alive`
-/// when responding directly without reading the body.
+/// when responding directly without reading the body. Call it only once
+/// the body won't be read: it drops a pending `100 Continue`.
 ///
 /// A response that keeps the connection alive must first drain the body.
 /// std.http asserts when the client ends that body early, and on GET, HEAD
