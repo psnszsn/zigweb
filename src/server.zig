@@ -50,6 +50,147 @@ pub const Response = struct {
     }
 };
 
+/// How long a client gets for each phase of a request. Each deadline is set
+/// once when its phase starts and is never extended, so a client trickling
+/// bytes can't keep a connection open past it.
+pub const Timeouts = struct {
+    /// From accept, or the end of the previous response, until the request
+    /// head has arrived. Also caps how long a keep-alive connection idles.
+    head: Io.Duration = .fromSeconds(10),
+    /// From the end of the head, for every read of the request body.
+    body: Io.Duration = .fromSeconds(30),
+    /// From the end of the head, for every write of the response.
+    response: Io.Duration = .fromSeconds(60),
+};
+
+/// An HTTP server connection whose socket reads and writes fail once the
+/// current phase's deadline (see `Timeouts`) passes. The handler sees
+/// `error.ReadFailed` or `error.WriteFailed`, and the caller then closes
+/// the stream. Self-referential, so it MUST be initialized in place via
+/// `init(&self, ...)`.
+///
+/// A read returns on time. A write waits, until the deadline, for the
+/// socket to report room, and then blocks until the whole write is queued.
+/// Writes are capped at `max_write` bytes, which usually fits in the room
+/// the socket reported, but that isn't guaranteed: if it doesn't fit and
+/// the client has stopped reading, that one write blocks past the deadline
+/// until the client reads again or TCP gives up on the connection.
+///
+/// Needs an `Io` with concurrency (`std.Io.Threaded` has it). Without it,
+/// each read or write fails with `error.ConcurrencyUnavailable` rather than
+/// waiting with no deadline.
+pub const Connection = struct {
+    io: Io,
+    stream: Io.net.Stream,
+    timeouts: Timeouts,
+    read_deadline: Io.Timeout = .none,
+    write_deadline: Io.Timeout = .none,
+    reader: Io.Reader,
+    writer: Io.Writer,
+    http: std.http.Server,
+    /// Why the last read or write failed. `error.Timeout` means a deadline
+    /// passed.
+    err: ?Error = null,
+
+    pub const Error = Io.Operation.NetRead.Error || Io.Operation.NetWrite.Error || Io.OperateTimeoutError;
+
+    /// Upper bound on the bytes handed to one socket write.
+    pub const max_write = 16 * 1024;
+
+    pub fn init(c: *Connection, io: Io, stream: Io.net.Stream, timeouts: Timeouts, recv_buf: []u8, send_buf: []u8) void {
+        c.* = .{
+            .io = io,
+            .stream = stream,
+            .timeouts = timeouts,
+            .reader = .{
+                .vtable = &.{ .stream = streamImpl, .readVec = readVec },
+                .buffer = recv_buf,
+                .seek = 0,
+                .end = 0,
+            },
+            .writer = .{
+                .vtable = &.{ .drain = drain },
+                .buffer = send_buf,
+            },
+            .http = undefined,
+        };
+        c.http = .init(&c.reader, &c.writer);
+    }
+
+    /// Receives the next request head within `timeouts.head`, then starts
+    /// the body and response deadlines.
+    pub fn receiveHead(c: *Connection) std.http.Server.ReceiveHeadError!std.http.Server.Request {
+        c.read_deadline = .{ .deadline = .fromNow(c.io, .{ .raw = c.timeouts.head, .clock = .awake }) };
+        const request = try c.http.receiveHead();
+        c.read_deadline = .{ .deadline = .fromNow(c.io, .{ .raw = c.timeouts.body, .clock = .awake }) };
+        c.write_deadline = .{ .deadline = .fromNow(c.io, .{ .raw = c.timeouts.response, .clock = .awake }) };
+        return request;
+    }
+
+    fn streamImpl(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const dest = limit.slice(try w.writableSliceGreedy(1));
+        var data: [1][]u8 = .{dest};
+        const n = try readVec(r, &data);
+        w.advance(n);
+        return n;
+    }
+
+    fn readVec(r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+        const c: *Connection = @alignCast(@fieldParentPtr("reader", r));
+        var iovecs: [8][]u8 = undefined;
+        const dest_n, const data_size = try r.writableVector(&iovecs, data);
+        const result = c.io.operateTimeout(.{ .net_read = .{
+            .socket_handle = c.stream.socket.handle,
+            .data = iovecs[0..dest_n],
+        } }, c.read_deadline) catch |err| return c.fail(err, error.ReadFailed);
+        const n = (result.net_read catch |err| return c.fail(err, error.ReadFailed)).data_len;
+        if (n == 0) return error.EndOfStream;
+        if (n > data_size) {
+            r.end += n - data_size;
+            return data_size;
+        }
+        return n;
+    }
+
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const c: *Connection = @alignCast(@fieldParentPtr("writer", w));
+        const buffered = w.buffered();
+        const header = buffered[0..@min(buffered.len, max_write)];
+        // After the buffer, at most one slice of `data`, capped to what's
+        // left of `max_write`.
+        const budget = max_write - header.len;
+        var part: []const u8 = "";
+        var reps: usize = 1;
+        if (header.len == buffered.len and budget > 0) {
+            for (data[0 .. data.len - 1]) |d| {
+                if (d.len != 0) {
+                    part = d[0..@min(d.len, budget)];
+                    break;
+                }
+            } else if (splat != 0) {
+                const pattern = data[data.len - 1];
+                if (pattern.len <= budget) {
+                    part = pattern;
+                    reps = @min(splat, budget / @max(pattern.len, 1));
+                } else part = pattern[0..budget];
+            }
+        }
+        const result = c.io.operateTimeout(.{ .net_write = .{
+            .socket_handle = c.stream.socket.handle,
+            .header = header,
+            .data = &.{part},
+            .splat = reps,
+        } }, c.write_deadline) catch |err| return c.fail(err, error.WriteFailed);
+        const n = result.net_write catch |err| return c.fail(err, error.WriteFailed);
+        return w.consume(n);
+    }
+
+    fn fail(c: *Connection, err: Error, comptime as: anytype) @TypeOf(as) {
+        c.err = err;
+        return as;
+    }
+};
+
 /// Generate an etag value from random bytes.
 /// Returns a quoted 16-character hex string suitable for HTTP ETag headers.
 pub fn generateEtag(io: Io) [18]u8 {
@@ -278,4 +419,66 @@ test "keepAliveOverUnreadBody closes over a partly read body" {
     var got: [2]u8 = undefined;
     try body.readSliceAll(&got);
     try std.testing.expect(!keepAliveOverUnreadBody(&request));
+}
+
+/// A connected loopback pair: `.client` and `.server` streams.
+fn testStreams(io: Io) !struct { client: Io.net.Stream, server: Io.net.Stream } {
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    errdefer client.close(io);
+    return .{ .client = client, .server = try listener.accept(io) };
+}
+
+fn testElapsedMs(io: Io, start: Io.Clock.Timestamp) i64 {
+    return start.untilNow(io).raw.toMilliseconds();
+}
+
+test "Connection fails a read once the head deadline passes" {
+    const io = std.testing.io;
+    const s = try testStreams(io);
+    defer s.client.close(io);
+    defer s.server.close(io);
+
+    var recv_buf: [1024]u8 = undefined;
+    var send_buf: [1024]u8 = undefined;
+    var conn: Connection = undefined;
+    conn.init(io, s.server, .{ .head = .fromMilliseconds(200) }, &recv_buf, &send_buf);
+
+    var client_writer = s.client.writer(io, &.{});
+    try client_writer.interface.writeAll("GET / HTTP/1.1\r\nHost: x\r\n");
+
+    const start: Io.Clock.Timestamp = .now(io, .awake);
+    try std.testing.expectError(error.ReadFailed, conn.receiveHead());
+    try std.testing.expectEqual(@as(?Connection.Error, error.Timeout), conn.err);
+    const ms = testElapsedMs(io, start);
+    try std.testing.expect(ms >= 190 and ms < 2000);
+}
+
+test "Connection fails a write to a client that stops reading" {
+    const io = std.testing.io;
+    const s = try testStreams(io);
+    defer s.client.close(io);
+    defer s.server.close(io);
+
+    var recv_buf: [1024]u8 = undefined;
+    var send_buf: [1024]u8 = undefined;
+    var conn: Connection = undefined;
+    conn.init(io, s.server, .{ .response = .fromMilliseconds(200) }, &recv_buf, &send_buf);
+
+    var client_writer = s.client.writer(io, &.{});
+    try client_writer.interface.writeAll("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    _ = try conn.receiveHead();
+
+    // Far more than loopback socket buffers hold; the client reads none.
+    const start: Io.Clock.Timestamp = .now(io, .awake);
+    const chunk: [64 * 1024]u8 = @splat('x');
+    const result = for (0..4096) |_| {
+        conn.writer.writeAll(&chunk) catch |err| break err;
+    } else {};
+    try std.testing.expectError(error.WriteFailed, result);
+    try std.testing.expectEqual(@as(?Connection.Error, error.Timeout), conn.err);
+    const ms = testElapsedMs(io, start);
+    try std.testing.expect(ms >= 190 and ms < 2000);
 }

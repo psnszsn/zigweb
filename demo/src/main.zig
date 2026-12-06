@@ -96,15 +96,13 @@ fn accept(io: Io, stream: net.Stream, web_dir: Io.Dir, app: *const App) void {
 
     var recv_buf: [8192]u8 = undefined;
     var send_buf: [8192]u8 = undefined;
-    var conn_reader = stream.reader(io, &recv_buf);
-    var conn_writer = stream.writer(io, &send_buf);
-    var server = std.http.Server.init(&conn_reader.interface, &conn_writer.interface);
+    // Reads and writes fail once a phase's deadline passes; the stream is
+    // then closed, freeing this thread and any pool slot the handler held.
+    var conn: zigweb.server.Connection = undefined;
+    conn.init(io, stream, .{}, &recv_buf, &send_buf);
 
-    while (server.reader.state == .ready) {
-        var request = server.receiveHead() catch |err| switch (err) {
-            error.HttpConnectionClosing => return,
-            else => return,
-        };
+    while (conn.http.reader.state == .ready) {
+        var request = conn.receiveHead() catch return;
         serveRequest(&request, io, web_dir, app) catch return;
     }
 }
