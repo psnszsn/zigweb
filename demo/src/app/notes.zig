@@ -10,12 +10,15 @@ pub const QueryParams = struct {
     /// Pages are rendered into memory before they are sent, so the size
     /// is capped to bound that buffer.
     pub const max_size = 100;
+    pub const max_page = 1_000_000;
 
     pub fn from_query(query: []const u8, buf: []u8) QueryParams {
         var f = query_parse.parseQueryInto(QueryParams, query, buf);
         if (f.page == 0) f.page = 1;
         if (f.size == 0) f.size = 10;
         f.size = @min(f.size, max_size);
+        // Keeps the row offset, (page - 1) * size, within an i64.
+        f.page = @min(f.page, max_page);
         return f;
     }
     fn filterValues(qp: *const QueryParams) [filters_spec.len]Table.FilterValue {
@@ -296,7 +299,7 @@ fn renderRegion(
 
 /// The export is rendered into memory before it is sent (so no pool slot
 /// waits on the client), which bounds it to this many notes.
-const max_export_rows = 10_000;
+const max_export_rows = 1_000;
 
 fn handleExport(request: *std.http.Server.Request, io: std.Io, app: *const App, session: i64) !void {
     var out: std.Io.Writer.Allocating = .init(std.heap.smp_allocator);
@@ -323,7 +326,7 @@ fn handleExport(request: *std.http.Server.Request, io: std.Io, app: *const App, 
             .q = null,
             .created_from = null,
             .created_to = null,
-            .limit = -1,
+            .limit = max_export_rows, // the count above can be stale by now
             .offset = 0,
         });
         defer rows.deinit();
