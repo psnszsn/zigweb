@@ -10,6 +10,7 @@ import json
 import os
 import secrets
 import socket
+import time
 import urllib.parse
 
 BASE_URL = os.environ.get("BASE_URL", "http://localhost:8080")
@@ -324,6 +325,31 @@ def test_closing_mid_upload_does_not_reset_the_client():
         sock.shutdown(socket.SHUT_WR)
         while sock.recv(4096):
             pass
+    assert_alive()
+
+
+def test_drain_gives_up_on_an_endless_upload():
+    # The drain is bounded in time, so a client that never stops sending
+    # can't hold the connection's worker.
+    with socket.create_connection((_url.hostname, _url.port), timeout=5) as sock:
+        sock.sendall(
+            f"POST /notes/add HTTP/1.1\r\nHost: {_url.netloc}\r\n"
+            "Content-Length: 1000000000\r\n\r\n".encode()
+        )
+        received = b""
+        while b"\r\n\r\n" not in received:
+            data = sock.recv(4096)
+            assert data, f"closed before the response: {received!r}"
+            received += data
+        assert status_lines(received) == [b"HTTP/1.1 303 See Other"]
+        start = time.monotonic()
+        try:
+            while time.monotonic() - start < 8:
+                sock.sendall(b"x" * 65536)
+            raise AssertionError("server kept draining past its deadline")
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        assert time.monotonic() - start < 4
     assert_alive()
 
 
