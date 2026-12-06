@@ -26,7 +26,7 @@ test "migrate creates all tables from empty db" {
     try migrate.migrateSchema(tables, t.allocator, conn);
 
     try t.expect(tableExists(conn, "credentials"));
-    try t.expect(tableExists(conn, "sessions"));
+    try t.expect(tableExists(conn, "auth_sessions"));
 }
 
 test "migrate is idempotent on current schema" {
@@ -40,7 +40,7 @@ test "migrate is idempotent on current schema" {
     try migrate.migrateSchema(tables, t.allocator, conn);
 
     try t.expect(tableExists(conn, "credentials"));
-    try t.expect(tableExists(conn, "sessions"));
+    try t.expect(tableExists(conn, "auth_sessions"));
 }
 
 test "migrate drops removed tables" {

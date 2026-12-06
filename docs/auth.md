@@ -3,7 +3,7 @@
 *2026-12-06T12:32:17Z by Showboat 0.6.1*
 <!-- showboat-id: 8b7fe1e4-5fa6-45f2-9b08-d0ca492309d7 -->
 
-Passwordless authentication using WebAuthn/FIDO2 with ECDSA P-256 (ES256). Challenges live in a bounded in-memory pool (max 64, 5-minute expiry). Sessions are cookie-based, backed by SQLite.
+Passwordless authentication using WebAuthn/FIDO2 with ECDSA P-256 (ES256). Challenges live in a bounded in-memory pool (max 64, 5-minute expiry). Sessions are cookie-based, backed by SQLite, and expire on the server.
 
 Registration is open: anyone who can reach `/auth/register` can enroll a credential and log in. `getSession` tells you *who* is calling, not what they may do, so gate anything sensitive on the returned credential, not on the mere presence of a session.
 
@@ -47,11 +47,11 @@ grep -n -A4 'switch (inserted)' src/auth.zig
 ```
 
 ```output
-253:            switch (inserted) {
-254-                .ok => {},
-255-                .duplicate => return fail(request, .conflict, "Credential already registered"),
-256-                .failed => return fail(request, .internal_server_error, "Internal Server Error"),
-257-            }
+275:            switch (inserted) {
+276-                .ok => {},
+277-                .duplicate => return fail(request, .conflict, "Credential already registered"),
+278-                .failed => return fail(request, .internal_server_error, "Internal Server Error"),
+279-            }
 ```
 
 ## 2. Login
@@ -77,26 +77,69 @@ grep -n -A14 'Consumed only after the signature verifies' src/auth.zig
 ```
 
 ```output
-435:            // Consumed only after the signature verifies, so a failed attempt
-436-            // doesn't burn a valid challenge.
-437-            if (!auth.consumeChallengeLocked(challenge_raw, io)) {
-438-                return fail(request, .bad_request, "Unknown challenge");
-439-            }
-440-
-441-            var token: [16]u8 = undefined;
-442-            io.randomSecure(&token) catch |err| switch (err) {
-443-                error.Canceled => return error.Canceled,
-444-                error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
-445-            };
-446-
-447-            const session_ok = blk: {
-448-                const slot = try ctx.pool.acquire(io);
-449-                defer ctx.pool.release(io, slot);
+457:            // Consumed only after the signature verifies, so a failed attempt
+458-            // doesn't burn a valid challenge.
+459-            if (!auth.consumeChallengeLocked(challenge_raw, io)) {
+460-                return fail(request, .bad_request, "Unknown challenge");
+461-            }
+462-
+463-            var token: [16]u8 = undefined;
+464-            io.randomSecure(&token) catch |err| switch (err) {
+465-                error.Canceled => return error.Canceled,
+466-                error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
+467-            };
+468-
+469-            const now = Io.Timestamp.now(io, .real).toSeconds();
+470-            const session_ok = blk: {
+471-                const slot = try ctx.pool.acquire(io);
 ```
 
-The session cookie is `HttpOnly; SameSite=Lax; Path=/`, plus `Secure` unless `secure_cookie = false`. With `cookie_domain` set it also carries `Domain=`, which shares the token with every matching subdomain. Combined with open registration, a subdomain gate that only checks for a session admits anyone who registers. Sessions do not yet expire on the server; they last until logout.
+The session cookie is `HttpOnly; SameSite=Lax; Path=/`, plus `Secure` unless `secure_cookie = false`. With `cookie_domain` set it also carries `Domain=`, which shares the token with every matching subdomain. Combined with open registration, a subdomain gate that only checks for a session admits anyone who registers.
 
-## 3. Request checks
+## 3. Session lifetime
+
+The database holds the SHA-256 of each session token, never the token itself, so a copy of the database can't be used to log in. A session is rejected once it has gone unused for `session_idle_timeout` (default 30 days), or once it is older than `session_max_age` (default 365 days) however recently it was used. The cookie's `Max-Age` is `session_max_age`. To save writes, `last_seen` moves at most once a day, so a session can expire up to a day before its idle timeout:
+
+```bash
+grep -n -A18 '^fn findSession' src/auth.zig
+```
+
+```output
+582:fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, now: i64) ?i64 {
+583-    const hash = hashToken(token);
+584-    // The row is reset before the write below, so no read snapshot is open.
+585-    const credential, const created, const last_seen = blk: {
+586-        const row = qs.select_session.run(@src(), db, .{zqlite.blob(&hash)}) orelse return null;
+587-        defer row.deinit();
+588-        break :blk .{ row.get(.credential), row.get(.created), row.get(.last_seen) };
+589-    };
+590-    const cut = auth.cutoffs(now);
+591-    if (last_seen <= cut.idle or created <= cut.age) return null;
+592-    if (now - last_seen >= last_seen_interval_s) {
+593-        // The session is valid either way; a missed write only means the
+594-        // idle timeout counts from the previous one.
+595-        qs.touch_session.run(@src(), db, .{ now, zqlite.blob(&hash) }) catch {
+596-            log.err("touch session failed: {s}", .{db.conn.lastError()});
+597-        };
+598-    }
+599-    return credential;
+600-}
+```
+
+Expired rows are deleted at login: each new session first deletes every expired one, so the table holds the live sessions plus any that expired since the last login.
+
+```bash
+grep -n -A3 'delete_expired_sessions: Database.Query' src/auth.zig
+```
+
+```output
+86:    delete_expired_sessions: Database.Query(
+87-        "DELETE FROM auth_sessions WHERE last_seen <= :idle_cutoff OR created <= :age_cutoff",
+88-        .{ .kind = .exec, .args = struct { idle_cutoff: i64, age_cutoff: i64 } },
+89-    ),
+```
+
+## 4. Request checks
 
 Every auth POST must come from the app's own origin. Browsers always send `Origin` on POST, so a missing or foreign one is a cross-site request, such as a login CSRF that would sign the victim into the attacker's account:
 
@@ -128,7 +171,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8080/auth/logi
 417
 ```
 
-## 4. Logout
+## 5. Logout
 
 `POST /auth/logout` deletes the session row and clears the cookie, repeating every attribute (`Domain` in particular) so a domain-scoped cookie does not survive.
 
