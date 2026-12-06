@@ -90,17 +90,37 @@ def assert_alive():
     assert status == 200
 
 
-def json_post(path, payload, origin=BASE_URL):
+def json_post(path, payload, origin=BASE_URL, cookie=None):
     headers = {"Content-Type": "application/json"}
     if origin is not None:
         headers["Origin"] = origin
+    if cookie is not None:
+        headers["Cookie"] = cookie
     return request("POST", path, json.dumps(payload), headers)
 
 
-def forged_registration(cred_id: bytes) -> dict:
-    status, body = request("GET", "/auth/register-challenge")
-    assert status == 200
-    challenge = json.loads(body)["challenge"]
+def fetch_challenge(path):
+    """GETs a challenge endpoint. Returns its options and the `Set-Cookie`
+    header that binds the challenge to the caller."""
+    conn = http.client.HTTPConnection(_url.hostname, _url.port, timeout=5)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        assert resp.status == 200
+        return json.loads(resp.read()), resp.getheader("Set-Cookie")
+    finally:
+        conn.close()
+
+
+def cookie_pair(set_cookie: str) -> str:
+    return set_cookie.split(";")[0]
+
+
+def forged_registration(cred_id: bytes, fmt="none", att_stmt=None, extra=None):
+    """A registration payload signed for no authenticator, and the cookie
+    its challenge was issued with."""
+    options, set_cookie = fetch_challenge("/auth/register-challenge")
+    challenge = options["challenge"]
 
     client_data = json.dumps(
         {"type": "webauthn.create", "challenge": challenge, "origin": BASE_URL}
@@ -115,43 +135,103 @@ def forged_registration(cred_id: bytes) -> dict:
         + cred_id
         + cose_key
     )
-    attestation = cbor({"fmt": "none", "attStmt": {}, "authData": auth_data})
+    attestation = cbor({"fmt": fmt, "attStmt": att_stmt or {}, "authData": auth_data, **(extra or {})})
     return {
         "id": b64url(cred_id),
         "clientDataJSON": b64url(client_data),
         "attestationObject": b64url(attestation),
-    }
+    }, cookie_pair(set_cookie)
+
+
+def register(cred_id: bytes, **kwargs):
+    payload, cookie = forged_registration(cred_id, **kwargs)
+    return json_post("/auth/register", payload, cookie=cookie)
 
 
 def test_register_challenge_names_rp_id():
-    status, body = request("GET", "/auth/register-challenge")
-    assert status == 200
-    assert json.loads(body)["rp"]["id"] == RP_ID
+    options, _ = fetch_challenge("/auth/register-challenge")
+    assert options["rp"]["id"] == RP_ID
+    assert options["attestation"] == "none"
+
+
+def test_challenge_cookies_are_short_lived_and_http_only():
+    for path, name in (
+        ("/auth/register-challenge", "webauthn_create"),
+        ("/auth/login-challenge", "webauthn_get"),
+    ):
+        _, set_cookie = fetch_challenge(path)
+        attrs = [a.strip() for a in set_cookie.split(";")]
+        assert attrs[0].startswith(name + "="), set_cookie
+        assert {"HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=300"} <= set(attrs[1:]), set_cookie
+
+
+def test_registration_needs_its_challenge_cookie():
+    payload, cookie = forged_registration(secrets.token_bytes(16))
+    name, value = cookie.split("=", 1)
+    flipped = value[:-2] + ("A" if value[-2] != "A" else "B") + value[-1]
+    _, login_set_cookie = fetch_challenge("/auth/login-challenge")
+    for wrong in (
+        None,  # no cookie
+        f"{name}={flipped}",  # tampered state
+        f"webauthn_get={value}",  # the right state under the login cookie's name
+        cookie_pair(login_set_cookie),  # another ceremony's cookie
+        cookie_pair(forged_registration(secrets.token_bytes(16))[1]),  # another challenge's cookie
+    ):
+        status, body = json_post("/auth/register", payload, cookie=wrong)
+        assert (status, body) == (400, b"Unknown challenge"), wrong
+    status, body = json_post("/auth/register", payload, cookie=cookie)
+    assert status == 200, body
+
+
+def test_successful_registration_clears_the_challenge_cookie():
+    payload, cookie = forged_registration(secrets.token_bytes(16))
+    conn = http.client.HTTPConnection(_url.hostname, _url.port, timeout=5)
+    try:
+        conn.request("POST", "/auth/register", json.dumps(payload), {
+            "Content-Type": "application/json", "Origin": BASE_URL, "Cookie": cookie,
+        })
+        resp = conn.getresponse()
+        assert resp.status == 200
+        cleared = resp.getheader("Set-Cookie")
+    finally:
+        conn.close()
+    assert cleared.startswith("webauthn_create=;") and "Max-Age=0" in cleared, cleared
+
+
+def test_only_none_attestation_is_accepted():
+    for kwargs in (
+        {"fmt": "packed"},
+        {"fmt": "packed", "att_stmt": {"alg": -7, "sig": b"\x30"}},
+        {"att_stmt": {"alg": -7}},
+    ):
+        status, body = register(secrets.token_bytes(16), **kwargs)
+        assert (status, body) == (400, b"Unsupported attestation format"), kwargs
+    assert_alive()
 
 
 def test_duplicate_credential_is_a_conflict_not_a_crash():
     cred_id = secrets.token_bytes(16)
-    status, _ = json_post("/auth/register", forged_registration(cred_id))
+    status, _ = register(cred_id)
     assert status == 200
 
-    status, body = json_post("/auth/register", forged_registration(cred_id))
+    status, body = register(cred_id)
     assert status == 409, body
     assert_alive()
 
 
 def test_overlong_credential_id_is_rejected():
-    status, body = json_post("/auth/register", forged_registration(secrets.token_bytes(1024)))
+    status, body = register(secrets.token_bytes(1024))
     assert (status, body) == (400, b"Invalid credential ID length")
     assert_alive()
 
 
 def test_longest_credential_id_registers_and_reaches_login_verification():
     cred_id = secrets.token_bytes(1023)
-    status, body = json_post("/auth/register", forged_registration(cred_id))
+    status, body = register(cred_id)
     assert status == 200, body
 
-    status, body = request("GET", "/auth/login-challenge")
-    challenge = json.loads(body)["challenge"]
+    options, set_cookie = fetch_challenge("/auth/login-challenge")
+    challenge = options["challenge"]
     client_data = json.dumps(
         {"type": "webauthn.get", "challenge": challenge, "origin": BASE_URL}
     ).encode()
@@ -161,17 +241,19 @@ def test_longest_credential_id_registers_and_reaches_login_verification():
         "clientDataJSON": b64url(client_data),
         "authenticatorData": b64url(auth_data),
         "signature": b64url(b"not a DER signature"),
-    })
+    }, cookie=cookie_pair(set_cookie))
     # Past the credential ID limit and on to signature parsing.
     assert (status, body) == (400, b"Invalid signature format")
 
 
 def register_with_expect(expect: str):
-    body = json.dumps(forged_registration(secrets.token_bytes(16))).encode()
+    payload, cookie = forged_registration(secrets.token_bytes(16))
+    body = json.dumps(payload).encode()
     head = (
         "POST /auth/register HTTP/1.1\r\n"
         f"Host: {_url.netloc}\r\n"
         f"Origin: {BASE_URL}\r\n"
+        f"Cookie: {cookie}\r\n"
         "Content-Type: application/json\r\n"
         f"Content-Length: {len(body)}\r\n"
         f"Expect: {expect}\r\n\r\n"

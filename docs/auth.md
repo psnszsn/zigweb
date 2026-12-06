@@ -3,9 +3,9 @@
 *2026-12-06T12:32:17Z by Showboat 0.6.1*
 <!-- showboat-id: 8b7fe1e4-5fa6-45f2-9b08-d0ca492309d7 -->
 
-Passwordless authentication using WebAuthn/FIDO2 with ECDSA P-256 (ES256). Challenges live in a bounded in-memory pool (max 64, 5-minute expiry). Sessions are cookie-based, backed by SQLite, and expire on the server.
+Passwordless authentication using WebAuthn/FIDO2 with ECDSA P-256 (ES256). Each challenge is bound to the browser that asked for it by a short-lived HMAC-keyed cookie, so the server keeps no challenge state. Sessions are cookie-based, backed by SQLite, and expire on the server.
 
-Registration is open: anyone who can reach `/auth/register` can enroll a credential and log in. `getSession` tells you *who* is calling, not what they may do, so gate anything sensitive on the returned credential, not on the mere presence of a session.
+Registration is open by default: anyone who can reach `/auth/register` can enroll a credential and log in. Set `allow_registration = false` to close it; both registration endpoints then answer `403`. A session means authentication, not authorization: `getSession` tells you *who* is calling, not what they may do, so gate anything sensitive on the returned credential, not on the mere presence of a session.
 
 ## 1. Registration
 
@@ -32,6 +32,7 @@ curl -s http://localhost:8080/auth/register-challenge | python3 -c 'import json,
         "userVerification": "preferred",
         "residentKey": "preferred"
     },
+    "attestation": "none",
     "user": {
         "id": "<random>",
         "name": "user",
@@ -40,18 +41,18 @@ curl -s http://localhost:8080/auth/register-challenge | python3 -c 'import json,
 }
 ```
 
-`/auth/register` checks the client data (type, origin, challenge) and the authenticator data (RP ID hash, UP and AT flags, a credential ID of 1 to 1023 bytes), then extracts the ES256 COSE key. Attestation statements are not verified. A credential ID that is already registered is a `409`, not a server error:
+`/auth/register` checks the client data (type, origin, challenge) and the authenticator data (RP ID hash, UP and AT flags, a credential ID of 1 to 1023 bytes), then extracts the ES256 COSE key. Attestation statements are not verified, so the options ask for `"attestation": "none"` and the server accepts only that: `fmt` must be `"none"` and `attStmt` the empty map. Any other format is a `400` rather than a statement accepted unchecked. A credential ID that is already registered is a `409`, not a server error:
 
 ```bash
 grep -n -A4 'switch (inserted)' src/auth.zig
 ```
 
 ```output
-279:            switch (inserted) {
-280-                .ok => {},
-281-                .duplicate => return fail(request, .conflict, "Credential already registered"),
-282-                .failed => return fail(request, .internal_server_error, "Internal Server Error"),
-283-            }
+281:            switch (inserted) {
+282-                .ok => {},
+283-                .duplicate => return fail(request, .conflict, "Credential already registered"),
+284-                .failed => return fail(request, .internal_server_error, "Internal Server Error"),
+285-            }
 ```
 
 ## 2. Login
@@ -70,33 +71,53 @@ curl -s http://localhost:8080/auth/login-challenge | python3 -c 'import json,sys
 }
 ```
 
-The challenge is consumed only *after* the signature verifies, so failed attempts do not burn valid challenges. Session tokens are 128 bits from the OS CSPRNG (`io.randomSecure`), and a request fails with `503` rather than falling back to weaker entropy:
+Session tokens are 128 bits from the OS CSPRNG (`io.randomSecure`), and a request fails with `503` rather than falling back to weaker entropy:
 
 ```bash
-grep -n -A14 'Consumed only after the signature verifies' src/auth.zig
+grep -n -B1 -A3 'io.randomSecure(&token)' src/auth.zig
 ```
 
 ```output
-461:            // Consumed only after the signature verifies, so a failed attempt
-462-            // doesn't burn a valid challenge.
-463-            if (!auth.consumeChallengeLocked(challenge_raw, io)) {
-464-                return fail(request, .bad_request, "Unknown challenge");
-465-            }
-466-
-467-            var token: [16]u8 = undefined;
-468-            io.randomSecure(&token) catch |err| switch (err) {
-469-                error.Canceled => return error.Canceled,
-470-                error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
-471-            };
-472-
-473-            const session_ok = blk: {
-474-                const slot = try ctx.pool.acquire(io);
-475-                defer ctx.pool.release(io, slot);
+472-            var token: [16]u8 = undefined;
+473:            io.randomSecure(&token) catch |err| switch (err) {
+474-                error.Canceled => return error.Canceled,
+475-                error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
+476-            };
 ```
 
 The session cookie is `HttpOnly; SameSite=Lax; Path=/`, plus `Secure` unless `secure_cookie = false`. With `cookie_domain` set it also carries `Domain=`, which shares the token with every matching subdomain. Combined with open registration, a subdomain gate that only checks for a session admits anyone who registers.
 
-## 3. Session lifetime
+## 3. Challenges
+
+Each challenge endpoint sets a cookie holding a random nonce and an expiry five minutes out. The challenge itself is the HMAC-SHA256 of the ceremony and that cookie, under a key drawn at `init`, so the server stores nothing. Registration and login use separate cookies (`webauthn_create`, `webauthn_get`), so one ceremony doesn't cancel the other:
+
+```bash
+curl -sv http://localhost:8080/auth/login-challenge 2>&1 | tr -d '\r' | grep '^< set-cookie' | sed -E 's/=[A-Za-z0-9_-]{32};/=<state>;/'
+```
+
+```output
+< set-cookie: webauthn_get=<state>; HttpOnly; SameSite=Strict; Path=/; Max-Age=300
+```
+
+On the POST, the challenge in the client data must be the MAC of the cookie the request carries, for the same ceremony, before the cookie's expiry. A forged, swapped, or missing cookie fails with `Unknown challenge`:
+
+```bash
+grep -n -A6 '^fn checkChallenge' src/auth.zig
+```
+
+```output
+699:fn checkChallenge(auth: *const Auth, ceremony: Ceremony, state: ?ChallengeState, challenge: [HmacSha256.mac_length]u8, now: i64) bool {
+700-    const st = state orelse return false;
+701-    const expected = auth.challengeMac(ceremony, &st);
+702-    if (!std.crypto.timing_safe.eql([HmacSha256.mac_length]u8, expected, challenge)) return false;
+703-    return now < std.mem.readInt(i64, st[16..24], .big);
+704-}
+705-
+```
+
+Success clears the cookie, but nothing records that a challenge was used: until it expires, a captured ceremony and its cookie verify again. The key is per process, so a restart fails the ceremonies in flight, and every process serving one origin needs to see both requests of a ceremony.
+
+## 4. Session lifetime
 
 The database holds the SHA-256 of each session token, never the token itself, so a copy of the database can't be used to log in. A session is rejected once it has gone unused for `session_idle_timeout` (default 30 days), or once its age reaches `session_max_age` (default 365 days) however recently it was used. Both count whole seconds. The cookie's `Max-Age` is `session_max_age`. To save writes, `last_seen` moves at most once a day, so a session can expire up to a day before its idle timeout:
 
@@ -105,29 +126,29 @@ grep -n -A22 '^fn findSession' src/auth.zig
 ```
 
 ```output
-584:fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, now: i64) ?i64 {
-585-    const hash = hashToken(token);
-586-    // The row is reset before the write below, so no read snapshot is open.
-587-    const credential, const created, const last_seen = blk: {
-588-        const row = qs.select_session.run(@src(), db, .{zqlite.blob(&hash)}) orelse return null;
-589-        defer row.deinit();
-590-        break :blk .{ row.get(.credential), row.get(.created), row.get(.last_seen) };
-591-    };
-592-    const cut = auth.cutoffs(now);
-593-    if (last_seen <= cut.idle or created <= cut.age) return null;
-594-    if (now - last_seen >= last_seen_interval_s) {
-595-        // The session is valid either way; a missed write only means the
-596-        // idle timeout counts from the previous one.
-597-        qs.touch_session.run(@src(), db, .{
-598-            .now = now,
-599-            .hash = zqlite.blob(&hash),
-600-            .touch_cutoff = now - last_seen_interval_s,
-601-        }) catch {
-602-            log.err("touch session failed: {s}", .{db.conn.lastError()});
-603-        };
-604-    }
-605-    return credential;
-606-}
+591:fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, now: i64) ?i64 {
+592-    const hash = hashToken(token);
+593-    // The row is reset before the write below, so no read snapshot is open.
+594-    const credential, const created, const last_seen = blk: {
+595-        const row = qs.select_session.run(@src(), db, .{zqlite.blob(&hash)}) orelse return null;
+596-        defer row.deinit();
+597-        break :blk .{ row.get(.credential), row.get(.created), row.get(.last_seen) };
+598-    };
+599-    const cut = auth.cutoffs(now);
+600-    if (last_seen <= cut.idle or created <= cut.age) return null;
+601-    if (now - last_seen >= last_seen_interval_s) {
+602-        // The session is valid either way; a missed write only means the
+603-        // idle timeout counts from the previous one.
+604-        qs.touch_session.run(@src(), db, .{
+605-            .now = now,
+606-            .hash = zqlite.blob(&hash),
+607-            .touch_cutoff = now - last_seen_interval_s,
+608-        }) catch {
+609-            log.err("touch session failed: {s}", .{db.conn.lastError()});
+610-        };
+611-    }
+612-    return credential;
+613-}
 ```
 
 Expired rows are deleted at login: each new session first deletes every expired one, so the table holds the live sessions plus any that expired since the last login.
@@ -137,13 +158,13 @@ grep -n -A3 'delete_expired_sessions: Database.Query' src/auth.zig
 ```
 
 ```output
-88:    delete_expired_sessions: Database.Query(
-89-        "DELETE FROM auth_sessions WHERE last_seen <= :idle_cutoff OR created <= :age_cutoff",
-90-        .{ .kind = .exec, .args = struct { idle_cutoff: i64, age_cutoff: i64 } },
-91-    ),
+90:    delete_expired_sessions: Database.Query(
+91-        "DELETE FROM auth_sessions WHERE last_seen <= :idle_cutoff OR created <= :age_cutoff",
+92-        .{ .kind = .exec, .args = struct { idle_cutoff: i64, age_cutoff: i64 } },
+93-    ),
 ```
 
-## 4. Request checks
+## 5. Request checks
 
 Every auth POST must come from the app's own origin. Browsers always send `Origin` on POST, so a missing or foreign one is a cross-site request, such as a login CSRF that would sign the victim into the attacker's account:
 
@@ -175,7 +196,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8080/auth/logi
 417
 ```
 
-## 5. Logout
+## 6. Logout
 
 `POST /auth/logout` deletes the session row and clears the cookie, repeating every attribute (`Domain` in particular) so a domain-scoped cookie does not survive.
 
