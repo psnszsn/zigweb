@@ -96,6 +96,11 @@ fn renderChrome(
                 try h.text("Notes");
             }
             {
+                try h.open(.button, .{ .id = "btn-add-passkey" });
+                defer h.close(.button);
+                try h.text("Add passkey");
+            }
+            {
                 try h.open(.button, .{ .id = "btn-logout" });
                 defer h.close(.button);
                 try h.text("Logout");

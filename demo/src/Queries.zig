@@ -4,7 +4,7 @@ const Database = @import("zigweb").Database;
 notes_list_filtered: Database.Query(
     \\SELECT id, content, status, category, created
     \\FROM notes
-    \\WHERE credential = :credential
+    \\WHERE user = :user
     \\  AND (:status IS NULL OR status IN (SELECT value FROM json_each(:status)))
     \\  AND (:category IS NULL OR category = :category)
     \\  AND (:q IS NULL OR content LIKE '%' || :q || '%')
@@ -23,7 +23,7 @@ notes_list_filtered: Database.Query(
             created: i64,
         },
         .args = struct {
-            credential: i64,
+            user: i64,
             status: ?[]const u8,
             category: ?[]const u8,
             q: ?[]const u8,
@@ -37,7 +37,7 @@ notes_list_filtered: Database.Query(
 notes_count_filtered: Database.Query(
     \\SELECT COUNT(*) AS total
     \\FROM notes
-    \\WHERE credential = :credential
+    \\WHERE user = :user
     \\  AND (:status IS NULL OR status IN (SELECT value FROM json_each(:status)))
     \\  AND (:category IS NULL OR category = :category)
     \\  AND (:q IS NULL OR content LIKE '%' || :q || '%')
@@ -48,7 +48,7 @@ notes_count_filtered: Database.Query(
         .kind = .row,
         .cols = struct { total: i64 },
         .args = struct {
-            credential: i64,
+            user: i64,
             status: ?[]const u8,
             category: ?[]const u8,
             q: ?[]const u8,
@@ -58,7 +58,7 @@ notes_count_filtered: Database.Query(
     },
 ),
 insert_note: Database.Query(
-    "INSERT INTO notes (credential, content, category) VALUES (?, ?, ?)",
+    "INSERT INTO notes (user, content, category) VALUES (?, ?, ?)",
     .{ .kind = .exec, .args = struct { i64, []const u8, []const u8 } },
 ),
 toggle_note_status: Database.Query(
@@ -68,7 +68,7 @@ toggle_note_status: Database.Query(
     \\  WHEN 'done' THEN 'archived'
     \\  ELSE 'open'
     \\END
-    \\WHERE credential = ? AND id = ?
+    \\WHERE user = ? AND id = ?
 ,
     .{ .kind = .exec, .args = struct { i64, i64 } },
 ),

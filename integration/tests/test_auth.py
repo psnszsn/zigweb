@@ -5,7 +5,7 @@ import threading
 import urllib.parse
 from playwright.sync_api import expect
 
-from conftest import new_auth_page
+from conftest import AUTHENTICATOR, new_auth_page
 
 BASE_URL = os.environ.get("BASE_URL", "http://localhost:8080")
 
@@ -108,6 +108,29 @@ def sign_in(page):
     page.click("#btn-login")
     expect(page.locator('a[href="/notes"]')).to_be_visible()
     return next(c for c in page.context.cookies() if c["name"] == "session")["value"]
+
+
+def test_added_passkey_signs_in_as_the_same_user(auth_page):
+    page = auth_page
+    sign_in(page)
+    assert page.request.post(BASE_URL + "/notes/add", form={"content": "kept-note"}).ok
+
+    # Swap in a second authenticator and add its passkey while signed in.
+    cdp = page.auth_cdp
+    cdp.send("WebAuthn.removeVirtualAuthenticator", {"authenticatorId": page.auth_id})
+    second = cdp.send("WebAuthn.addVirtualAuthenticator", {"options": AUTHENTICATOR})["authenticatorId"]
+    with page.expect_event("dialog") as dialog:
+        page.click("#btn-add-passkey")
+    assert dialog.value.message == "Passkey added"
+    dialog.value.accept()
+    assert len(cdp.send("WebAuthn.getCredentials", {"authenticatorId": second})["credentials"]) == 1
+
+    # Signing in with only the new passkey reaches the same notes.
+    page.click("#btn-logout")
+    page.click("#btn-login")
+    expect(page.locator('a[href="/notes"]')).to_be_visible()
+    page.goto(BASE_URL + "/notes")
+    expect(page.get_by_text("kept-note")).to_be_visible()
 
 
 def read_head(sock, buffered=b""):

@@ -4,6 +4,15 @@ from playwright.sync_api import sync_playwright
 
 BASE_URL = os.environ.get("BASE_URL", "http://localhost:8080")
 
+AUTHENTICATOR = {
+    "protocol": "ctap2",
+    "transport": "internal",
+    "hasResidentKey": True,
+    "hasUserVerification": True,
+    "isUserVerified": True,
+    "automaticPresenceSimulation": True,
+}
+
 
 @pytest.fixture(scope="session")
 def browser():
@@ -29,19 +38,7 @@ def new_auth_page(browser):
 
     client = context.new_cdp_session(page)
     client.send("WebAuthn.enable", {"enableUI": False})
-    result = client.send(
-        "WebAuthn.addVirtualAuthenticator",
-        {
-            "options": {
-                "protocol": "ctap2",
-                "transport": "internal",
-                "hasResidentKey": True,
-                "hasUserVerification": True,
-                "isUserVerified": True,
-                "automaticPresenceSimulation": True,
-            }
-        },
-    )
+    result = client.send("WebAuthn.addVirtualAuthenticator", {"options": AUTHENTICATOR})
 
     page.auth_cdp = client
     page.auth_id = result["authenticatorId"]
