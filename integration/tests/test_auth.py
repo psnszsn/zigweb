@@ -94,28 +94,66 @@ def test_cross_origin_logout_keeps_session(auth_page):
     page.wait_for_url(BASE_URL + "/notes")
 
 
-def test_signed_in_post_with_expect_continue_does_not_crash(auth_page):
-    page = auth_page
-
+def sign_in(page):
     page.click("#btn-register")
     page.wait_for_selector("#btn-register", state="detached")
     page.click("#btn-login")
     expect(page.locator('a[href="/notes"]')).to_be_visible()
-    session = next(c for c in page.context.cookies() if c["name"] == "session")
+    return next(c for c in page.context.cookies() if c["name"] == "session")["value"]
+
+
+def read_head(sock, buffered=b""):
+    """Reads one response head through its blank line; returns (head, rest)."""
+    while b"\r\n\r\n" not in buffered:
+        data = sock.recv(4096)
+        assert data, f"closed mid-head: {buffered!r}"
+        buffered += data
+    head, _, rest = buffered.partition(b"\r\n\r\n")
+    return head, rest
+
+
+def test_signed_in_post_with_expect_continue_does_not_crash(auth_page):
+    page = auth_page
+    session = sign_in(page)
 
     body = b"content=hello"
     url = urllib.parse.urlsplit(BASE_URL)
     with socket.create_connection((url.hostname, url.port), timeout=5) as sock:
         sock.sendall(
             f"POST /notes/add HTTP/1.1\r\nHost: {url.netloc}\r\n"
-            f"Cookie: session={session['value']}\r\n"
+            f"Cookie: session={session}\r\n"
             "Content-Type: application/x-www-form-urlencoded\r\n"
             f"Content-Length: {len(body)}\r\nExpect: 100-continue\r\n\r\n".encode()
         )
-        interim = sock.recv(4096)
-        assert interim.startswith(b"HTTP/1.1 100 Continue"), interim
+        interim, rest = read_head(sock)
+        assert interim == b"HTTP/1.1 100 Continue", interim
         sock.sendall(body)
-        assert sock.recv(4096).startswith(b"HTTP/1.1 "), "no final response"
+        final, _ = read_head(sock, rest)
+        lines = final.split(b"\r\n")
+        assert lines[0] == b"HTTP/1.1 303 See Other", final
+        assert b"location: /notes" in [line.lower() for line in lines], final
+
+    page.goto(BASE_URL + "/notes")
+    expect(page.get_by_text("hello")).to_be_visible()
+
+
+def test_signed_in_truncated_body_does_not_crash(auth_page):
+    # The toggle handler answers without reading the body; draining one that
+    # ends early used to trip a std.http assert and take the server down.
+    page = auth_page
+    session = sign_in(page)
+
+    url = urllib.parse.urlsplit(BASE_URL)
+    with socket.create_connection((url.hostname, url.port), timeout=5) as sock:
+        sock.sendall(
+            f"POST /notes/1/toggle HTTP/1.1\r\nHost: {url.netloc}\r\n"
+            f"Cookie: session={session}\r\nContent-Length: 100\r\n\r\nabc".encode()
+        )
+        sock.shutdown(socket.SHUT_WR)
+        received = b""
+        while data := sock.recv(4096):
+            received += data
+    assert received.startswith(b"HTTP/1.1 "), received
 
     page.goto(BASE_URL + "/")
     expect(page.locator('a[href="/notes"]')).to_be_visible()
