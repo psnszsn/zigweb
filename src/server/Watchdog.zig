@@ -42,11 +42,16 @@ pub fn watch(w: *Watchdog, io: Io, entry: *Entry, timeout: Io.Duration) void {
     w.entries.append(&entry.node);
 }
 
-/// Moves the deadline to `timeout` from now.
-pub fn extend(w: *Watchdog, io: Io, entry: *Entry, timeout: Io.Duration) void {
+/// Moves the deadline to `timeout` from now. Fails if the current deadline
+/// has already passed: `run` may have shut the socket down already, and a
+/// read can still return bytes that were buffered before that, so a request
+/// that arrives this way must not start with a fresh deadline.
+pub fn extend(w: *Watchdog, io: Io, entry: *Entry, timeout: Io.Duration) error{Timeout}!void {
     w.mutex.lockUncancelable(io);
     defer w.mutex.unlock(io);
-    entry.deadline = Io.Clock.awake.now(io).addDuration(timeout);
+    const now = Io.Clock.awake.now(io);
+    if (entry.deadline.compare(.lte, now)) return error.Timeout;
+    entry.deadline = now.addDuration(timeout);
 }
 
 /// Must come before the stream is closed: once the descriptor is closed it
@@ -105,15 +110,19 @@ const TestPair = struct {
 };
 
 /// Lets the server side block, then expires its entry. If that doesn't
-/// unblock it within a second, shuts the client down instead and records
-/// that, so a broken watchdog fails the test instead of hanging it.
-fn expireLater(w: *Watchdog, io: Io, entry: *Entry, client: net.Stream, fell_back: *bool) Io.Cancelable!void {
+/// unblock it within a second, shuts the server side down itself and
+/// records that, so a broken watchdog fails the test instead of hanging it.
+/// (Shutting the client down wouldn't do: a write blocked on a peer that
+/// stopped reading stays blocked.)
+fn expireLater(w: *Watchdog, io: Io, entry: *Entry, fell_back: *bool) Io.Cancelable!void {
     try io.sleep(.fromMilliseconds(50), .awake);
-    w.extend(io, entry, .zero);
+    w.mutex.lockUncancelable(io);
+    entry.deadline = Io.Clock.awake.now(io);
+    w.mutex.unlock(io);
     try w.expire(io);
     try io.sleep(.fromSeconds(1), .awake);
     fell_back.* = true;
-    client.shutdown(io, .both) catch {};
+    entry.stream.shutdown(io, .both) catch {};
 }
 
 test "expiring a connection wakes its blocked read" {
@@ -131,13 +140,15 @@ test "expiring a connection wakes its blocked read" {
     var fell_back = false;
     var group: Io.Group = .init;
     defer group.cancel(io);
-    group.concurrent(io, expireLater, .{ &w, io, &entry, p.client, &fell_back }) catch return error.SkipZigTest;
+    group.concurrent(io, expireLater, .{ &w, io, &entry, &fell_back }) catch return error.SkipZigTest;
 
     // The client never sends: only the shutdown can end this read.
     var buf: [16]u8 = undefined;
     var reader = p.conn.reader(io, &buf);
-    try t.expectError(error.EndOfStream, reader.interface.takeByte());
+    const got = reader.interface.takeByte();
+    group.cancel(io); // joins the helper before reading `fell_back`
     try t.expect(!fell_back);
+    try t.expectError(error.EndOfStream, got);
 }
 
 test "expiring a connection wakes its blocked write" {
@@ -155,12 +166,13 @@ test "expiring a connection wakes its blocked write" {
     var fell_back = false;
     var group: Io.Group = .init;
     defer group.cancel(io);
-    group.concurrent(io, expireLater, .{ &w, io, &entry, p.client, &fell_back }) catch return error.SkipZigTest;
+    group.concurrent(io, expireLater, .{ &w, io, &entry, &fell_back }) catch return error.SkipZigTest;
 
     // The client never reads: once the socket buffers fill, writes block.
     const chunk: [64 * 1024]u8 = @splat('x');
     var cw = p.conn.writer(io, &.{});
     while (true) cw.interface.writeAll(&chunk) catch break;
+    group.cancel(io); // joins the helper before reading `fell_back`
     try t.expect(!fell_back);
     // Writing after our own shutdown, not a reset from the peer.
     try t.expectEqual(@as(?net.Stream.Writer.Error, error.SocketUnconnected), cw.err);
@@ -181,7 +193,7 @@ test "a connection whose deadline keeps moving stays open" {
     // Five ticks span 100ms, past the first 50ms deadline.
     for (0..5) |_| {
         try io.sleep(.fromMilliseconds(20), .awake);
-        w.extend(io, &entry, .fromMilliseconds(50));
+        try w.extend(io, &entry, .fromMilliseconds(50));
         try w.expire(io);
     }
     try t.expect(!entry.expired(io));
@@ -213,4 +225,19 @@ test "run stops when canceled while expired entries remain" {
         try io.sleep(.fromMicroseconds(300), .awake);
         group.cancel(io);
     }
+}
+
+test "an entry past its deadline can't be extended" {
+    const t = std.testing;
+    const io = t.io;
+    var p: TestPair = undefined;
+    try p.init(io);
+    defer p.deinit(io);
+
+    var w: Watchdog = .{};
+    var entry: Entry = .{ .stream = p.conn };
+    w.watch(io, &entry, .zero);
+    defer w.unwatch(io, &entry);
+    try t.expectError(error.Timeout, w.extend(io, &entry, .fromSeconds(60)));
+    try t.expect(entry.expired(io));
 }

@@ -128,9 +128,11 @@ fn accept(io: Io, stream: net.Stream, web_dir: Io.Dir, srv: *const Server) void 
             error.HttpConnectionClosing => return,
             else => return,
         };
-        srv.watchdog.extend(io, &watched, request_timeout);
+        // Fails if the head arrived after the idle deadline (bytes buffered
+        // before the watchdog shut the socket down): drop it unserved.
+        srv.watchdog.extend(io, &watched, request_timeout) catch return;
         serveRequest(&request, io, web_dir, srv, &watched) catch return;
-        srv.watchdog.extend(io, &watched, idle_timeout);
+        srv.watchdog.extend(io, &watched, idle_timeout) catch return;
     }
 }
 
