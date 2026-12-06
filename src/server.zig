@@ -212,27 +212,41 @@ pub fn checkExpect(request: *std.http.Server.Request) !bool {
 /// connection closes instead, and a pending `100 Continue` is dropped so the
 /// client isn't asked for a body the server will throw away.
 pub fn keepAliveOverUnreadBody(request: *std.http.Server.Request) bool {
-    const head = request.head;
-    if (request.server.reader.state != .received_head) return true;
-    // With no Content-Length or transfer coding, std reads a POST-like body
-    // as unframed (unread, can't be drained), and other methods as empty.
-    const absent: u64 = if (head.method.requestHasBody()) 1 else 0;
-    if (head.transfer_encoding == .none and (head.content_length orelse absent) == 0) return true;
+    switch (request.server.reader.state) {
+        .ready => return true,
+        .received_head => if (!mayHaveBody(request)) return true,
+        // A body reader that hasn't reached the end: std won't drain it.
+        else => {},
+    }
     request.head.expect = null;
     return false;
+}
+
+fn mayHaveBody(request: *std.http.Server.Request) bool {
+    // The raw header, since std files some codings (gzip, "none") elsewhere
+    // or nowhere and leaves `transfer_encoding` at `.none`.
+    var it = request.iterateHeaders();
+    while (it.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "transfer-encoding")) return true;
+    }
+    if (request.head.content_length) |len| return len != 0;
+    // Unframed: std reads a POST-like body to EOF, and other methods' as empty.
+    return request.head.method.requestHasBody();
 }
 
 /// Call before closing a connection the server ended (any reader state but
 /// `.ready`), with the response already flushed. Closing a socket that still
 /// has unread input makes the kernel send RST, and a client still uploading
 /// a body can lose the response to it. So this stops sending, then discards
-/// input until the client closes or two seconds pass.
+/// input until the client closes or two seconds pass, whichever is first.
 pub fn drainBeforeClose(io: Io, stream: Io.net.Stream) void {
     stream.shutdown(io, .send) catch return;
     const deadline: Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(2), .clock = .awake });
     var buf: [4096]u8 = undefined;
     var data: [1][]u8 = .{&buf};
-    while (true) {
+    // Checked before each read too: a read on a socket that is already
+    // readable succeeds even once the timeout has run out.
+    while (Io.Clock.Timestamp.now(io, .awake).compare(.lt, deadline)) {
         const result = io.operateTimeout(.{ .net_read = .{
             .socket_handle = stream.socket.handle,
             .data = &data,
@@ -329,11 +343,25 @@ test "keepAliveOverUnreadBody closes over any unread body" {
     // A body declared on GET would otherwise be parsed as the next request.
     try std.testing.expect(!(try testKeepAlive("GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\nGET /")).keep_alive);
     try std.testing.expect(!(try testKeepAlive("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")).keep_alive);
+    try std.testing.expect(!(try testKeepAlive("GET / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n")).keep_alive);
+    try std.testing.expect(!(try testKeepAlive("GET / HTTP/1.1\r\nTransfer-Encoding: none\r\n\r\n")).keep_alive);
     try std.testing.expect(!(try testKeepAlive("POST / HTTP/1.1\r\n\r\n")).keep_alive);
     try std.testing.expect(!(try testKeepAlive("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")).keep_alive);
     const r = try testKeepAlive("POST / HTTP/1.1\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n");
     try std.testing.expect(!r.keep_alive);
     try std.testing.expectEqual(@as(?[]const u8, null), r.expect);
+}
+
+test "keepAliveOverUnreadBody closes over a partly read body" {
+    var in: std.Io.Reader = .fixed("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nab");
+    var out_buf: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var srv = std.http.Server.init(&in, &out);
+    var request = try srv.receiveHead();
+    const body = try request.readerExpectContinue(&.{});
+    var got: [2]u8 = undefined;
+    try body.readSliceAll(&got);
+    try std.testing.expect(!keepAliveOverUnreadBody(&request));
 }
 
 fn testFraming(raw: []const u8) !struct { ok: bool, content_length: ?u64 } {
