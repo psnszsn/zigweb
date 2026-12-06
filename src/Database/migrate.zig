@@ -86,10 +86,10 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
     // Removed tables (in db but not in pristine), dropped in one
     // transaction. Foreign keys are off meanwhile, or dropping a table that
     // another removed table still references would fail (DROP TABLE deletes
-    // its rows first). Before committing, any row left pointing into a
-    // missing table must belong to a table rebuilt below; declared tables
-    // reference only declared ones (`checkForeignKeyTargets`), so that
-    // catches tables outside the inventory, such as `_litestream*`. The
+    // its rows first). Before committing, no kept table outside `Tables`
+    // (such as `_litestream*`) may have a foreign key into a table that was
+    // just dropped, with or without rows. Declared tables reference only
+    // declared ones (`checkForeignKeyTargets`) or are rebuilt below. The
     // write lock covers the drops and the check.
     if (hasRemovedTables(&db_tables, &pristine_tables)) {
         changes_made = true;
@@ -98,22 +98,22 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
         defer if (foreign_keys) conn.execNoArgs("PRAGMA foreign_keys=ON") catch {};
         conn.execNoArgs("BEGIN IMMEDIATE") catch return error.MigrateFailed;
         errdefer conn.rollback();
+        const before = try tableNames(arena, conn);
         for (db_tables.keys()) |name| {
             if (!pristine_tables.contains(name)) {
                 log.info("Dropping table '{s}'", .{name});
                 try dropTable(conn, name);
             }
         }
-        var fk_rows = conn.rows("PRAGMA foreign_key_check", .{}) catch return error.MigrateFailed;
-        defer fk_rows.deinit();
         var dangling = false;
-        while (fk_rows.next()) |row| {
-            if (rebuiltLater(tables_to_migrate[0..migrate_count], row.text(0))) continue;
-            if (try tableExists(conn, row.text(2))) continue;
-            log.warn("table '{s}' references '{s}', which would be dropped", .{ row.text(0), row.text(2) });
-            dangling = true;
+        for (try tableNames(arena, conn)) |name| {
+            if (containsIgnoreCase(pristine_tables.keys(), name)) continue;
+            for (try foreignKeyList(arena, conn, name)) |fk| {
+                if (!containsIgnoreCase(before, fk.table) or try tableExists(conn, fk.table)) continue;
+                log.warn("table '{s}' references '{s}', which would be dropped", .{ name, fk.table });
+                dangling = true;
+            }
         }
-        if (fk_rows.err) |err| return err;
         if (dangling) return error.DanglingForeignKey;
         try conn.commit();
     }
@@ -392,8 +392,8 @@ fn getSchemaEntries(arena: Allocator, conn: zqlite.Conn, schema_type: []const u8
 }
 
 fn tableInfo(arena: Allocator, conn: zqlite.Conn, table_name: []const u8) !TableInfo {
-    var buf: [256]u8 = undefined;
-    const query = std.fmt.bufPrint(&buf, "PRAGMA table_info({s})", .{table_name}) catch return error.BufOverflow;
+    const quoted = try std.mem.replaceOwned(u8, arena, table_name, "\"", "\"\"");
+    const query = try std.fmt.allocPrintSentinel(arena, "PRAGMA table_info(\"{s}\")", .{quoted}, 0);
 
     var rows = try conn.rows(query, .{});
     defer rows.deinit();
@@ -514,8 +514,8 @@ fn getAllViewsReferencing(arena: Allocator, conn: zqlite.Conn, table_name: []con
 // -- Comparison helpers --
 
 fn foreignKeyList(arena: Allocator, conn: zqlite.Conn, table_name: []const u8) ![]ForeignKey {
-    var buf: [256]u8 = undefined;
-    const query = std.fmt.bufPrint(&buf, "PRAGMA foreign_key_list({s})", .{table_name}) catch return error.BufOverflow;
+    const quoted = try std.mem.replaceOwned(u8, arena, table_name, "\"", "\"\"");
+    const query = try std.fmt.allocPrintSentinel(arena, "PRAGMA foreign_key_list(\"{s}\")", .{quoted}, 0);
 
     var rows = try conn.rows(query, .{});
     defer rows.deinit();
@@ -654,7 +654,8 @@ fn unusedTableName(arena: Allocator, conn: zqlite.Conn, base: []const u8) ![]con
         const row = conn.row(
             \\SELECT 1 FROM sqlite_schema
             \\WHERE name = ?1 COLLATE NOCASE OR instr(lower(sql), lower(?1)) > 0
-            \\UNION ALL SELECT 1 FROM sqlite_temp_schema WHERE name = ?1 COLLATE NOCASE
+            \\UNION ALL SELECT 1 FROM sqlite_temp_schema
+            \\WHERE name = ?1 COLLATE NOCASE OR instr(lower(sql), lower(?1)) > 0
         , .{name}) catch return error.MigrateFailed;
         const row_ = row orelse return name;
         row_.deinit();
@@ -667,12 +668,13 @@ fn containsIgnoreCase(names: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-/// Fails if a table in `db` has a foreign key into a table `db` lacks.
+/// Fails if a table in `db_tables` has a foreign key into a table `db`
+/// lacks (such as one only the database being migrated has).
 fn checkForeignKeyTargets(arena: Allocator, db: zqlite.Conn, db_tables: *const StringMap) !void {
     var dangling = false;
     for (db_tables.keys()) |name| {
         for (try foreignKeyList(arena, db, name)) |fk| {
-            if (containsIgnoreCase(db_tables.keys(), fk.table)) continue;
+            if (try tableExists(db, fk.table)) continue;
             log.warn("table '{s}' references undeclared table '{s}'", .{ name, fk.table });
             dangling = true;
         }
@@ -683,6 +685,16 @@ fn checkForeignKeyTargets(arena: Allocator, db: zqlite.Conn, db_tables: *const S
 fn hasRemovedTables(db_tables: *const StringMap, pristine_tables: *const StringMap) bool {
     for (db_tables.keys()) |name| if (!pristine_tables.contains(name)) return true;
     return false;
+}
+
+/// Every table in the main schema, including ones outside the inventory.
+fn tableNames(arena: Allocator, conn: zqlite.Conn) ![]const []const u8 {
+    var rows = conn.rows("SELECT name FROM sqlite_schema WHERE type = 'table'", .{}) catch return error.MigrateFailed;
+    defer rows.deinit();
+    var names: std.ArrayList([]const u8) = .empty;
+    while (rows.next()) |row| try names.append(arena, try arena.dupe(u8, row.text(0)));
+    if (rows.err) |err| return err;
+    return names.items;
 }
 
 fn tableExists(conn: zqlite.Conn, name: []const u8) !bool {
