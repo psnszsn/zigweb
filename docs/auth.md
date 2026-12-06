@@ -59,7 +59,7 @@ grep -n -A6 'const user = switch (stored)' src/auth.zig
 397-            };
 ```
 
-Upgrading from credential-keyed auth: the tables are now `auth_users`, `auth_credentials` and `auth_user_sessions`, so the migrator drops the old `credentials` and sessions tables. Everyone signs in again with a new passkey. App tables must reference `auth_users(id)`; the migrator refuses to run, before changing anything, while a declared table still references a table it would drop, and rolls back its drops while kept rows still point into one, whatever their `ON DELETE` action. Rename a table whose rows belonged to credentials (the demo's notes became `user_notes`) so it is dropped too, and reset any other data keyed on credential ids, since `getSession` now returns user ids that can collide with them.
+Upgrading from credential-keyed auth: the tables are now `auth_users`, `auth_credentials` and `auth_user_sessions`, so the migrator drops the old `credentials` and sessions tables. Everyone signs in again with a new passkey. App tables must reference `auth_users(id)`; the migrator refuses to run, before changing anything, while a declared table still references a table it would drop, and rolls back its drops while kept rows still point into one, whatever their `ON DELETE` action (a row of a composite key counts while any of its columns holds a value). Rename a table whose rows belonged to credentials (the demo's notes became `user_notes`) so it is dropped too, and reset any other data keyed on credential ids, since `getSession` now returns user ids that can collide with them.
 
 ## 2. Login
 

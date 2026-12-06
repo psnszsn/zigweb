@@ -88,8 +88,9 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
     // no ON DELETE actions. That is safe because, before committing, no
     // kept table may be left with a foreign key into a table just dropped
     // (shadow tables of a dropped virtual table included), unless it is
-    // rebuilt below with no value in that key; declared keys were checked
-    // up front (`checkForeignKeyTargets`). So the drops touch only
+    // rebuilt below with no value in that key, and no declared table may
+    // declare one; most declared keys were checked up front
+    // (`checkForeignKeyTargets`). So the drops touch only
     // discarded rows, and a kept row that still points into a removed
     // table refuses the migration, whatever its ON DELETE action. The write
     // lock covers the drops and the check.
@@ -119,6 +120,14 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
                 } else if (try hasValue(arena, conn, name, fk.from)) {
                     log.warn("rows of '{s}' still reference '{s}', which is being dropped", .{ name, fk.table });
                 } else continue;
+                dangling = true;
+            }
+        }
+        // The preflight missed storage a removed virtual table took along.
+        for (pristine_tables.keys()) |name| {
+            for (try foreignKeyList(arena, pristine, name)) |fk| {
+                if (!containsIgnoreCase(before, fk.table) or try tableExists(conn, fk.table)) continue;
+                log.warn("table '{s}' references '{s}', which is being dropped", .{ name, fk.table });
                 dangling = true;
             }
         }
@@ -264,8 +273,9 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
             // Step 10: Verify foreign key constraints. A row pointing into an
             // undeclared (dropped) table is left alone only if its table is
             // rebuilt later in this loop, which replaces its keys with the
-            // declared ones (`checkForeignKeyTargets`). That holds on a
-            // retry too, after an earlier run dropped the table and failed.
+            // declared ones (`checkForeignKeyTargets`). The drops above
+            // refuse to leave such rows, so they predate this migrator or
+            // point into a table that never existed.
             var fk_rows = conn.rows("PRAGMA foreign_key_check", .{}) catch return error.MigrateFailed;
             defer fk_rows.deinit();
             while (fk_rows.next()) |row| {
@@ -521,7 +531,7 @@ fn getAllViewsReferencing(arena: Allocator, conn: zqlite.Conn, table_name: []con
 // -- Comparison helpers --
 
 fn foreignKeyList(arena: Allocator, conn: zqlite.Conn, table_name: []const u8) ![]ForeignKey {
-    const query = try std.fmt.allocPrintSentinel(arena, "PRAGMA foreign_key_list({s})", .{try quoteIdent(arena, table_name)}, 0);
+    const query = try std.fmt.allocPrintSentinel(arena, "PRAGMA main.foreign_key_list({s})", .{try quoteIdent(arena, table_name)}, 0);
 
     var rows = try conn.rows(query, .{});
     defer rows.deinit();
@@ -690,9 +700,11 @@ fn checkForeignKeyTargets(arena: Allocator, pristine: zqlite.Conn, pristine_tabl
     if (dangling) return error.DanglingForeignKey;
 }
 
-/// Whether any row of `table` has a value in `column`.
+/// Whether any row of `table` has a value in `column`. Stricter than
+/// SQLite for a composite key, which references nothing while any of its
+/// columns is NULL.
 fn hasValue(arena: Allocator, conn: zqlite.Conn, table: []const u8, column: []const u8) !bool {
-    const query = try std.fmt.allocPrintSentinel(arena, "SELECT 1 FROM {s} WHERE {s} IS NOT NULL LIMIT 1", .{
+    const query = try std.fmt.allocPrintSentinel(arena, "SELECT 1 FROM main.{s} WHERE {s} IS NOT NULL LIMIT 1", .{
         try quoteIdent(arena, table), try quoteIdent(arena, column),
     }, 0);
     const row = conn.row(query, .{}) catch return error.MigrateFailed;
