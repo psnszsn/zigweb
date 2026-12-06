@@ -386,3 +386,62 @@ test "migrate's rebuild name never matches a temporary table's" {
     defer count.deinit();
     try t.expectEqual(1, count.int(0));
 }
+
+test "migrate refuses to drop a table an empty unmanaged one references" {
+    const conn = openMemory();
+    defer conn.close();
+    try conn.execNoArgs(
+        \\CREATE TABLE old_parent (id INTEGER PRIMARY KEY);
+        \\CREATE TABLE _litestream_child (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES old_parent(id));
+    );
+    const NewTables = struct {
+        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY)" };
+    };
+    try t.expectError(error.DanglingForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
+    try t.expect(tableExists(conn, "old_parent"));
+}
+
+test "migrate ignores an unmanaged reference to a table that never existed" {
+    const conn = openMemory();
+    defer conn.close();
+    try conn.execNoArgs(
+        \\CREATE TABLE old_stuff (id INTEGER PRIMARY KEY);
+        \\CREATE TABLE _litestream_g (id INTEGER PRIMARY KEY, x INTEGER REFERENCES ghost(id));
+        \\INSERT INTO _litestream_g (id, x) VALUES (1, 1);
+    );
+    const NewTables = struct {
+        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY)" };
+    };
+    try migrate.migrateSchema(NewTables, t.allocator, conn);
+    try t.expect(!tableExists(conn, "old_stuff"));
+}
+
+test "migrate drops a table while a kept key awaits its unique index" {
+    const conn = openMemory();
+    defer conn.close();
+    conn.execNoArgs("PRAGMA foreign_keys = true") catch unreachable;
+    // `c` references `p(code)`, unique only once the declared index exists.
+    try conn.execNoArgs("CREATE TABLE old_stuff (id INTEGER PRIMARY KEY)");
+    const NewTables = struct {
+        pub const p: tables.Table = .{
+            .schema = "CREATE TABLE IF NOT EXISTS p (id INTEGER PRIMARY KEY, code TEXT)",
+            .indexes = &.{"CREATE UNIQUE INDEX IF NOT EXISTS p_code ON p (code)"},
+        };
+        pub const c: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS c (id INTEGER PRIMARY KEY, code TEXT REFERENCES p(code))" };
+    };
+    try migrate.migrateSchema(NewTables, t.allocator, conn);
+    try t.expect(!tableExists(conn, "old_stuff"));
+}
+
+test "migrate accepts table names that need quoting and keys into full-text storage" {
+    const conn = openMemory();
+    defer conn.close();
+    const NewTables = struct {
+        pub const order: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS \"order item\" (id INTEGER PRIMARY KEY)" };
+        pub const docs: tables.Table = .{ .schema = "CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(body)" };
+        pub const refs: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS refs (id INTEGER PRIMARY KEY, block INTEGER REFERENCES docs_data(id))" };
+    };
+    try migrate.migrateSchema(NewTables, t.allocator, conn);
+    try migrate.migrateSchema(NewTables, t.allocator, conn);
+    try t.expect(tableExists(conn, "order item") and tableExists(conn, "refs"));
+}
