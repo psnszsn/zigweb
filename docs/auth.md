@@ -1,23 +1,26 @@
 # WebAuthn Authentication Flow
 
-*2026-03-16T12:17:35Z by Showboat 0.6.1*
-<!-- showboat-id: 8f8456b0-fe0c-4e25-b8a1-80f1b652b53e -->
+*2026-12-06T12:32:17Z by Showboat 0.6.1*
+<!-- showboat-id: 8b7fe1e4-5fa6-45f2-9b08-d0ca492309d7 -->
 
-Passwordless authentication using WebAuthn/FIDO2 with ECDSA P-256. Challenges are stored in a bounded in-memory pool (max 64, 5-minute expiry). Sessions are cookie-based, backed by SQLite.
+Passwordless authentication using WebAuthn/FIDO2 with ECDSA P-256 (ES256). Challenges live in a bounded in-memory pool (max 64, 5-minute expiry). Sessions are cookie-based, backed by SQLite.
+
+Registration is open: anyone who can reach `/auth/register` can enroll a credential and log in. `getSession` tells you *who* is calling, not what they may do, so gate anything sensitive on the returned credential, not on the mere presence of a session.
 
 ## 1. Registration
 
-The client fetches a challenge, then the browser calls `navigator.credentials.create()` to generate a key pair. The server stores the public key.
+The client fetches creation options, then the browser calls `navigator.credentials.create()`. The options name the relying party explicitly, so an origin on a subdomain of `rp_id` registers against the right RP ID hash.
 
 ```bash
-curl -s http://localhost:8080/auth/register-challenge | python3 -m json.tool
+curl -s http://localhost:8080/auth/register-challenge | python3 -c 'import json,sys; d=json.load(sys.stdin); d["challenge"]=d["user"]["id"]="<random>"; print(json.dumps(d, indent=4))'
 ```
 
 ```output
 {
-    "challenge": "p8zuUTxCNr2TSknWiOjd6YNbgrFtX0UIkv14uqrLPLo",
+    "challenge": "<random>",
     "rp": {
-        "name": "ZigWeb Demo"
+        "name": "ZigWeb Demo",
+        "id": "localhost"
     },
     "pubKeyCredParams": [
         {
@@ -30,200 +33,115 @@ curl -s http://localhost:8080/auth/register-challenge | python3 -m json.tool
         "residentKey": "preferred"
     },
     "user": {
-        "id": "p8zuUTxCNr2TSknWiOjd6YNbgrFtX0UIkv14uqrLPLo",
+        "id": "<random>",
         "name": "user",
         "displayName": "User"
     }
 }
 ```
 
-The server verifies the attestation object (`/auth/register`): checks origin, consumes the challenge, verifies the RP ID hash, and extracts the COSE public key from the CBOR authData.
+`/auth/register` checks the client data (type, origin, challenge) and the authenticator data (RP ID hash, UP and AT flags, a credential ID of 1 to 1023 bytes), then extracts the ES256 COSE key. Attestation statements are not verified. A credential ID that is already registered is a `409`, not a server error:
 
 ```bash
-sed -n '192,259p' src/auth.zig
+grep -n -A8 'qs.insert_credential.run' src/auth.zig
 ```
 
 ```output
-    // Parse authData: rpIdHash(32) + flags(1) + signCount(4) + aaguid(16) + credIdLen(2) + credId + coseKey
-    if (auth_data_slice.len < 55) {
-        try request.respond("authData too short", .{ .status = .bad_request });
-        return;
-    }
-
-    // Verify rpIdHash
-    var expected_rp_hash: [32]u8 = undefined;
-    Sha256.hash(auth.config.rp_id, &expected_rp_hash, .{});
-    if (!std.mem.eql(u8, auth_data_slice[0..32], &expected_rp_hash)) {
-        try request.respond("rpIdHash mismatch", .{ .status = .bad_request });
-        return;
-    }
-
-    // Verify flags: UP (bit 0) and AT (bit 6) must be set for registration
-    const flags = auth_data_slice[32];
-    if (flags & 0x41 != 0x41) {
-        try request.respond("Missing UP or AT flag", .{ .status = .bad_request });
-        return;
-    }
-
-    // aaguid at offset 37..53, credIdLen at 53..55
-    const cred_id_len = std.mem.readInt(u16, auth_data_slice[53..55], .big);
-    const cred_data_start: usize = 55;
-    const cred_data_end = cred_data_start + cred_id_len;
-
-    if (auth_data_slice.len < cred_data_end) {
-        try request.respond("authData truncated", .{ .status = .bad_request });
-        return;
-    }
-
-    const cred_id_bytes = auth_data_slice[cred_data_start..cred_data_end];
-    const cose_key_bytes = auth_data_slice[cred_data_end..];
-
-    // Parse COSE key to get public key
-    const pub_key = parseCoseKey(cose_key_bytes) catch {
-        try request.respond("Invalid COSE key", .{ .status = .bad_request });
-        return;
-    };
-
-    // Serialize public key to SEC1 uncompressed (65 bytes)
-    const sec1 = pub_key.toUncompressedSec1();
-
-    // Consume challenge under lock
-    {
-        auth.mutex.lockUncancelable(io);
-        defer auth.mutex.unlock(io);
-
-        if (!auth.consumeChallenge(challenge_raw, Io.Timestamp.now(io, .real))) {
-            try request.respond("Unknown challenge", .{ .status = .bad_request });
-            return;
-        }
-    }
-
-    // DB ops outside lock
-    auth.qs.insert_credential.run(@src(), auth.db.*, .{
-        .cred_id = zqlite.blob(cred_id_bytes),
-        .public_key = zqlite.blob(&sec1),
-    });
-
-    log.info("Registered credential ({} bytes)", .{cred_id_bytes.len});
-
-    try request.respond("{\"ok\":true}", .{
-        .extra_headers = &.{
-            .{ .name = "content-type", .value = "application/json" },
-        },
-    });
-}
+231:        qs.insert_credential.run(@src(), db, .{
+232-            zqlite.blob(cred_id_bytes),
+233-            zqlite.blob(&sec1),
+234-        }) catch |err| {
+235-            if (err == error.ConstraintUnique) return fail(request, .conflict, "Credential already registered");
+236-            log.err("insert credential failed: {s}", .{db.conn.lastError()});
+237-            return fail(request, .internal_server_error, "Internal Server Error");
+238-        };
+239-
 ```
 
 ## 2. Login
 
-The client fetches a login challenge, then the browser calls `navigator.credentials.get()` to sign it. The server verifies the signature, then creates a session.
+The client fetches a login challenge, then the browser calls `navigator.credentials.get()` to sign it. The server verifies the signature over `authenticatorData || SHA-256(clientDataJSON)` and creates a session.
 
 ```bash
-curl -s http://localhost:8080/auth/login-challenge | python3 -m json.tool
+curl -s http://localhost:8080/auth/login-challenge | python3 -c 'import json,sys; d=json.load(sys.stdin); d["challenge"]="<random>"; print(json.dumps(d, indent=4))'
 ```
 
 ```output
 {
-    "challenge": "aEphGl61ZUapeCMmR4yAEkswMxMqvtm2GNNHuXLTlVE",
+    "challenge": "<random>",
     "rpId": "localhost",
     "userVerification": "preferred"
 }
 ```
 
-The signature is verified *before* consuming the challenge, so failed attempts do not waste valid challenges.
+The challenge is consumed only *after* the signature verifies, so failed attempts do not burn valid challenges. Session tokens are 128 bits from the OS CSPRNG (`io.randomSecure`), and a request fails with `503` rather than falling back to weaker entropy:
 
 ```bash
-sed -n '422,496p' src/auth.zig
+grep -n -A14 'Consumed only after the signature verifies' src/auth.zig
 ```
 
 ```output
-    // Verify signature: signed_data = authenticatorData ++ sha256(clientDataJSON)
-    var client_data_hash: [32]u8 = undefined;
-    Sha256.hash(client_data_json, &client_data_hash, .{});
-    var signed_data: [544]u8 = undefined; // 512 (max auth_data) + 32 (hash)
-    @memcpy(signed_data[0..auth_data_len], auth_data);
-    @memcpy(signed_data[auth_data_len .. auth_data_len + 32], &client_data_hash);
-
-    const sig = EcdsaP256Sha256.Signature.fromDer(sig_raw[0..sig_len]) catch {
-        try request.respond("Invalid signature format", .{ .status = .bad_request });
-        return;
-    };
-
-    // DB ops outside lock
-    const row = auth.qs.select_credential.run(@src(), auth.db.*, .{
-        .cred_id = zqlite.blob(cred_id_raw[0..cred_id_len]),
-    });
-
-    if (row == null) {
-        try request.respond("Unknown credential", .{ .status = .bad_request });
-        return;
-    }
-
-    const cred_row = row.?;
-    const cred_db_id = cred_row.get(.id);
-    const sec1_blob = cred_row.textNoDupe(.public_key);
-
-    if (sec1_blob.len != 65) {
-        try request.respond("Corrupted credential", .{ .status = .internal_server_error });
-        return;
-    }
-
-    const pub_key = EcdsaP256Sha256.PublicKey.fromSec1(sec1_blob[0..65]) catch {
-        try request.respond("Corrupted credential key", .{ .status = .internal_server_error });
-        return;
-    };
-
-    sig.verify(signed_data[0 .. auth_data_len + 32], pub_key) catch {
-        try request.respond("Signature verification failed", .{ .status = .bad_request });
-        return;
-    };
-
-    // Consume challenge under lock (after successful signature verification)
-    {
-        auth.mutex.lockUncancelable(io);
-        defer auth.mutex.unlock(io);
-
-        if (!auth.consumeChallenge(challenge_raw, Io.Timestamp.now(io, .real))) {
-            try request.respond("Unknown challenge", .{ .status = .bad_request });
-            return;
-        }
-    }
-
-    // Generate session token and insert
-    var token: [16]u8 = undefined;
-    io.random(&token);
-
-    auth.qs.insert_session.run(@src(), auth.db.*, .{
-        .token = zqlite.blob(&token),
-        .credential = cred_db_id,
-    });
-
-    const token_hex = std.fmt.bytesToHex(token, .lower);
-    var cookie_buf: [128]u8 = undefined;
-    const secure_suffix: []const u8 = if (auth.config.secure_cookie) "; Secure" else "";
-    const cookie = std.fmt.bufPrint(&cookie_buf, "session={s}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000{s}", .{ token_hex, secure_suffix }) catch unreachable;
-
-    log.info("Login successful, session created", .{});
-
-    try request.respond("{\"ok\":true}", .{
-        .extra_headers = &.{
-            .{ .name = "content-type", .value = "application/json" },
-            .{ .name = "set-cookie", .value = cookie },
-        },
-    });
-}
+419:        // Consumed only after the signature verifies, so a failed attempt
+420-        // doesn't burn a valid challenge.
+421-        if (!auth.consumeChallengeLocked(challenge_raw, io)) {
+422-            return fail(request, .bad_request, "Unknown challenge");
+423-        }
+424-
+425-        var token: [16]u8 = undefined;
+426-        io.randomSecure(&token) catch |err| switch (err) {
+427-            error.Canceled => return error.Canceled,
+428-            error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
+429-        };
+430-
+431-        qs.insert_session.run(@src(), db, .{
+432-            zqlite.blob(&token),
+433-            cred_db_id,
 ```
 
-## 3. Logout
+The session cookie is `HttpOnly; SameSite=Lax; Path=/`, plus `Secure` unless `secure_cookie = false`. With `cookie_domain` set it also carries `Domain=`, which shares the token with every matching subdomain. Combined with open registration, a subdomain gate that only checks for a session admits anyone who registers. Sessions do not yet expire on the server; they last until logout.
 
-Deletes the session from the database and clears the cookie.
+## 3. Request checks
+
+Every auth POST must come from the app's own origin. Browsers always send `Origin` on POST, so a missing or foreign one is a cross-site request, such as a login CSRF that would sign the victim into the attacker's account:
 
 ```bash
-curl -sv http://localhost:8080/auth/logout 2>&1 | grep -E "^< (HTTP|location|set-cookie)"
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8080/auth/login -H 'Origin: https://evil.example' -H 'Content-Type: application/json' -d '{}'
+```
+
+```output
+403
+```
+
+Ceremony POSTs must be `application/json`, which a plain cross-site HTML form cannot send:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8080/auth/login -H 'Origin: http://localhost:8080' -H 'Content-Type: text/plain' -d '{}'
+```
+
+```output
+415
+```
+
+`Expect: 100-continue` is honoured. Any other expectation gets `417`. Error responses close the connection instead of draining an unread body:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8080/auth/login -H 'Origin: http://localhost:8080' -H 'Content-Type: application/json' -H 'Expect: something-else' -d '{}'
+```
+
+```output
+417
+```
+
+## 4. Logout
+
+`POST /auth/logout` deletes the session row and clears the cookie, repeating every attribute (`Domain` in particular) so a domain-scoped cookie does not survive.
+
+```bash
+curl -sv -X POST http://localhost:8080/auth/logout -H 'Origin: http://localhost:8080' 2>&1 | tr -d '\r' | grep -E '^< (HTTP|location|set-cookie)'
 ```
 
 ```output
 < HTTP/1.1 303 See Other
 < location: /
-< set-cookie: session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0
+< set-cookie: session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0
 ```
