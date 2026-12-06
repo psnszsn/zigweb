@@ -6,7 +6,10 @@
 //!     defer pool.release(io, slot);
 //!     try slot.qs.app.insert_note.run(@src(), slot.db, .{ ... });
 //!
-//! `acquire` waits while every connection is in use.
+//! `acquire` waits while every connection is in use. A slot held across
+//! client I/O (reading the body, writing the response) is unavailable for
+//! that long, so `size` stalled clients block every database route; put a
+//! buffering proxy in front or acquire only around the database work.
 const std = @import("std");
 const Io = std.Io;
 const zqlite = @import("zqlite");
