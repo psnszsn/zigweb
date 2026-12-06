@@ -291,3 +291,50 @@ test "savepoint refuses a transaction SQLite already rolled back" {
     tx.end();
     try t.expect(zqlite.c.sqlite3_get_autocommit(db.conn.conn) != 0);
 }
+
+const PoolTables = struct {
+    pub const items: zigweb.tables.Table = .{
+        .schema =
+        \\CREATE TABLE IF NOT EXISTS items (
+        \\  id INTEGER PRIMARY KEY
+        \\);
+        ,
+    };
+};
+
+const PoolQueries = struct {
+    insert: Database.Query("INSERT INTO items (id) VALUES (?)", .{ .kind = .exec, .args = struct { i64 } }),
+    count: Database.Query("SELECT count(*) AS n FROM items", .{ .kind = .row, .cols = struct { n: i64 } }),
+};
+
+test "pool hands each holder its own migrated connection and statements" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, ".zig-cache/tmp/{s}/pool.db", .{tmp.sub_path}, 0);
+
+    const Pool = Database.Pool(PoolTables, struct { items: PoolQueries });
+    const pool = try Pool.init(.{ .size = 2, .path = path, .gpa = t.allocator });
+    defer pool.deinit();
+
+    const a = try pool.acquire(t.io);
+    const b = try pool.acquire(t.io);
+    try t.expect(a != b);
+    try t.expect(a.db.conn.conn != b.db.conn.conn);
+
+    // Separate connections to one database: a commit on one is seen by the other.
+    try a.qs.items.insert.run(@src(), a.db, .{1});
+    const row = b.qs.items.count.run(@src(), b.db, .{}).?;
+    const n = row.get(.n);
+    // Closed before release: a slot must go back with no cursor open.
+    row.deinit();
+    try t.expectEqual(@as(i64, 1), n);
+
+    pool.release(t.io, a);
+    pool.release(t.io, b);
+
+    // Released slots come back with their own statements.
+    const c = try pool.acquire(t.io);
+    defer pool.release(t.io, c);
+    try t.expect(c == a or c == b);
+}

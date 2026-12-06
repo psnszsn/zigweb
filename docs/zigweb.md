@@ -55,7 +55,7 @@ pub const server = @import("server.zig");
 
 ### Database (src/Database.zig)
 
-SQLite wrapper with compile-time query validation. Key public API: `open()` for connection+pragmas only, `init()` for full setup with table creation and migration, `Query()` for type-safe prepared statements, `Rows` iterator, and `initQueries()` to batch-prepare all queries in a struct.
+SQLite wrapper with compile-time query validation. Key public API: `open()` for connection+pragmas only, `init()` for full setup with table creation and migration, `Query()` for type-safe prepared statements, `Rows` iterator, `initQueries()` to batch-prepare all queries in a struct, and `Pool(Tables, Statements)` for concurrent handlers: a fixed set of connections, each with its own prepared statements, acquired per request. SQLite connections and statements must not be shared between threads.
 
 ```bash
 sed -n '1,4p; /^pub fn open/,/^}/p; /^pub fn init/,/^}/p' src/Database.zig
