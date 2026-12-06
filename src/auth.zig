@@ -5,14 +5,16 @@ const zqlite = @import("zqlite");
 const Io = std.Io;
 const EcdsaP256Sha256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const base64url = std.base64.url_safe_no_pad;
 const Database = @import("Database.zig");
 const server = @import("server.zig");
 
 const log = std.log.scoped(.auth);
 
-const max_pending = 64;
-const challenge_timeout = Io.Duration.fromSeconds(5 * 60);
+/// How long a ceremony may take, from fetching the challenge to posting the
+/// result. Also the challenge cookie's `Max-Age`.
+const challenge_timeout_s = 5 * 60;
 /// WebAuthn caps credential IDs at 1023 bytes. Registration and login share
 /// the limit so every credential that registers can also log in.
 const max_cred_id_len = 1023;
@@ -24,21 +26,22 @@ const cookie_buf_len = 128 + max_cookie_domain_len;
 /// session costs one write a day rather than one per request.
 const last_seen_interval_s = std.time.s_per_day;
 
-const PendingChallenge = struct {
-    challenge: [32]u8,
-    timestamp: Io.Timestamp,
-};
-
 pub const Config = struct {
     app_name: []const u8,
     origin: []const u8,
     rp_id: []const u8,
     debug_bypass: bool = false,
     secure_cookie: bool = true,
+    /// When false, `handleRegisterChallenge` and `handleRegister` answer
+    /// 403, so no new credential can enroll. Registration is open by
+    /// default: anyone who can reach the endpoints gets a credential and
+    /// can log in.
+    allow_registration: bool = true,
     /// When set, session cookies carry `Domain=<value>` so subdomains
     /// (e.g. a forward_auth-gated service) receive them too. Every matching
-    /// subdomain then sees the session token. Registration is open, so a
-    /// gate that only checks for a session admits anyone who registers.
+    /// subdomain then sees the session token. A session proves who is
+    /// calling, not what they may do: with registration open, a gate that
+    /// only checks for a session admits anyone who registers.
     cookie_domain: ?[]const u8 = null,
     /// A session unused for this long is rejected. `last_seen` lags use by
     /// up to a day, so a session can expire up to a day early. Must be
@@ -49,14 +52,13 @@ pub const Config = struct {
     session_max_age: Io.Duration = .fromSeconds(365 * std.time.s_per_day),
 };
 
-pub const InitError = error{ InvalidCookieDomain, InvalidSessionLifetime };
+pub const InitError = error{ InvalidCookieDomain, InvalidSessionLifetime } || Io.RandomSecureError;
 
 config: Config,
-mutex: *Io.Mutex,
-challenge_buf: [max_pending]PendingChallenge = undefined,
-pending_challenges: ChallengeList = .empty,
-
-const ChallengeList = std.ArrayList(PendingChallenge);
+/// Keys the challenge MACs. Random per process, so a restart fails the
+/// ceremonies in flight, and every process serving one origin needs to see
+/// both halves of a ceremony.
+challenge_key: [HmacSha256.key_length]u8,
 
 pub const Queries = struct {
     insert_credential: Database.Query(
@@ -91,7 +93,7 @@ pub const Queries = struct {
     ),
 };
 
-pub fn init(auth: *Auth, cfg: Config, mtx: *Io.Mutex) InitError!void {
+pub fn init(auth: *Auth, cfg: Config, io: Io) InitError!void {
     if (cfg.cookie_domain) |d| if (!validCookieDomain(d)) return error.InvalidCookieDomain;
     // Within a day `last_seen` may not move, so a shorter idle timeout would
     // expire sessions in use. Max-Age is a u32. Compared in whole seconds,
@@ -100,11 +102,8 @@ pub fn init(auth: *Auth, cfg: Config, mtx: *Io.Mutex) InitError!void {
     const idle = @divTrunc(cfg.session_idle_timeout.nanoseconds, std.time.ns_per_s);
     const age = @divTrunc(cfg.session_max_age.nanoseconds, std.time.ns_per_s);
     if (idle <= last_seen_interval_s or idle > age or age > std.math.maxInt(u32)) return error.InvalidSessionLifetime;
-    auth.* = .{
-        .config = cfg,
-        .mutex = mtx,
-    };
-    auth.pending_challenges = ChallengeList.initBuffer(&auth.challenge_buf);
+    auth.* = .{ .config = cfg, .challenge_key = undefined };
+    try io.randomSecure(&auth.challenge_key);
 }
 
 /// Per-request context: the `Auth` instance and the app's database pool.
@@ -126,10 +125,12 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
         pub fn handleRegisterChallenge(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
             const auth = ctx.auth;
             if (!try server.checkExpect(request)) return;
-            const challenge = try auth.issueChallenge(request, io) orelse return;
+            if (!auth.config.allow_registration) return fail(request, .forbidden, "Registration closed");
+            var cookie_buf: [challenge_cookie_buf_len]u8 = undefined;
+            const issued = try auth.issueChallenge(request, io, .create, &cookie_buf) orelse return;
 
             var challenge_b64_buf: [64]u8 = undefined;
-            const challenge_b64 = base64url.Encoder.encode(&challenge_b64_buf, &challenge);
+            const challenge_b64 = base64url.Encoder.encode(&challenge_b64_buf, &issued.challenge);
 
             var write_buf: [4096]u8 = undefined;
             var body_writer = try request.respondStreaming(&write_buf, .{
@@ -137,18 +138,22 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
                     .keep_alive = server.keepAliveOverUnreadBody(request),
                     .extra_headers = &.{
                         .{ .name = "content-type", .value = "application/json" },
+                        .{ .name = "set-cookie", .value = issued.cookie },
                     },
                 },
             });
 
             try body_writer.writer.print(
-                \\{{"challenge":"{s}","rp":{{"name":{f},"id":{f}}},"pubKeyCredParams":[{{"type":"public-key","alg":-7}}],"authenticatorSelection":{{"userVerification":"preferred","residentKey":"preferred"}},"user":{{"id":"{s}","name":"user","displayName":"User"}}}}
+                \\{{"challenge":"{s}","rp":{{"name":{f},"id":{f}}},"pubKeyCredParams":[{{"type":"public-key","alg":-7}}],"authenticatorSelection":{{"userVerification":"preferred","residentKey":"preferred"}},"attestation":"none","user":{{"id":"{s}","name":"user","displayName":"User"}}}}
             , .{ challenge_b64, std.json.fmt(auth.config.app_name, .{}), std.json.fmt(auth.config.rp_id, .{}), challenge_b64 });
             try body_writer.end();
         }
 
         pub fn handleRegister(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
             const auth = ctx.auth;
+            if (!auth.config.allow_registration) return fail(request, .forbidden, "Registration closed");
+            // Read before the body, which invalidates header strings.
+            const challenge_state = readChallengeState(request, .create);
             var read_buf: [4096]u8 = undefined;
             var body_buf: [4096]u8 = undefined;
             const body = try auth.readJsonPost(request, &read_buf, &body_buf) orelse return;
@@ -196,6 +201,9 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
             base64url.Decoder.decode(&challenge_raw, client_data.value.challenge) catch {
                 return fail(request, .bad_request, "Invalid challenge base64");
             };
+            if (!auth.checkChallenge(.create, challenge_state, challenge_raw, Io.Timestamp.now(io, .real).toSeconds())) {
+                return fail(request, .bad_request, "Unknown challenge");
+            }
 
             // Decode attestationObject (CBOR)
             var att_raw: [2048]u8 = undefined;
@@ -210,12 +218,10 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
             };
             const att_bytes = att_raw[0..att_len];
 
-            // Parse CBOR attestation object to extract authData
-            var auth_data_slice: []const u8 = undefined;
-            const att_parsed = parseAttestationObject(att_bytes, &auth_data_slice);
-            if (!att_parsed) {
-                return fail(request, .bad_request, "Invalid attestation object");
-            }
+            const auth_data_slice = parseAttestationObject(att_bytes) catch |err| switch (err) {
+                error.InvalidAttestationObject => return fail(request, .bad_request, "Invalid attestation object"),
+                error.UnsupportedAttestation => return fail(request, .bad_request, "Unsupported attestation format"),
+            };
 
             // Parse authData: rpIdHash(32) + flags(1) + signCount(4) + aaguid(16) + credIdLen(2) + credId + coseKey
             if (auth_data_slice.len < 55) {
@@ -258,10 +264,6 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
             // Serialize public key to SEC1 uncompressed (65 bytes)
             const sec1 = pub_key.toUncompressedSec1();
 
-            if (!auth.consumeChallengeLocked(challenge_raw, io)) {
-                return fail(request, .bad_request, "Unknown challenge");
-            }
-
             const Inserted = enum { ok, duplicate, failed };
             const inserted: Inserted = blk: {
                 const slot = try ctx.pool.acquire(io);
@@ -284,9 +286,11 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
 
             log.info("Registered credential ({} bytes)", .{cred_id_bytes.len});
 
+            var cookie_buf: [challenge_cookie_buf_len]u8 = undefined;
             try request.respond("{\"ok\":true}", .{
                 .extra_headers = &.{
                     .{ .name = "content-type", .value = "application/json" },
+                    .{ .name = "set-cookie", .value = auth.challengeCookie(&cookie_buf, .create, "", 0) },
                 },
             });
         }
@@ -294,10 +298,11 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
         pub fn handleLoginChallenge(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
             const auth = ctx.auth;
             if (!try server.checkExpect(request)) return;
-            const challenge = try auth.issueChallenge(request, io) orelse return;
+            var cookie_buf: [challenge_cookie_buf_len]u8 = undefined;
+            const issued = try auth.issueChallenge(request, io, .get, &cookie_buf) orelse return;
 
             var challenge_b64_buf: [64]u8 = undefined;
-            const challenge_b64 = base64url.Encoder.encode(&challenge_b64_buf, &challenge);
+            const challenge_b64 = base64url.Encoder.encode(&challenge_b64_buf, &issued.challenge);
 
             var write_buf: [4096]u8 = undefined;
             var body_writer = try request.respondStreaming(&write_buf, .{
@@ -305,6 +310,7 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
                     .keep_alive = server.keepAliveOverUnreadBody(request),
                     .extra_headers = &.{
                         .{ .name = "content-type", .value = "application/json" },
+                        .{ .name = "set-cookie", .value = issued.cookie },
                     },
                 },
             });
@@ -317,6 +323,8 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
 
         pub fn handleLogin(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
             const auth = ctx.auth;
+            // Read before the body, which invalidates header strings.
+            const challenge_state = readChallengeState(request, .get);
             var read_buf: [4096]u8 = undefined;
             var body_buf: [4096]u8 = undefined;
             const body = try auth.readJsonPost(request, &read_buf, &body_buf) orelse return;
@@ -364,6 +372,9 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
             base64url.Decoder.decode(&challenge_raw, client_data.value.challenge) catch {
                 return fail(request, .bad_request, "Invalid challenge base64");
             };
+            if (!auth.checkChallenge(.get, challenge_state, challenge_raw, Io.Timestamp.now(io, .real).toSeconds())) {
+                return fail(request, .bad_request, "Unknown challenge");
+            }
 
             // Decode credential ID
             var cred_id_raw: [max_cred_id_len]u8 = undefined;
@@ -458,12 +469,6 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
                 return fail(request, .bad_request, "Signature verification failed");
             };
 
-            // Consumed only after the signature verifies, so a failed attempt
-            // doesn't burn a valid challenge.
-            if (!auth.consumeChallengeLocked(challenge_raw, io)) {
-                return fail(request, .bad_request, "Unknown challenge");
-            }
-
             var token: [16]u8 = undefined;
             io.randomSecure(&token) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
@@ -490,10 +495,12 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
 
             log.info("Login successful, session created", .{});
 
+            var challenge_cookie_buf: [challenge_cookie_buf_len]u8 = undefined;
             try request.respond("{\"ok\":true}", .{
                 .extra_headers = &.{
                     .{ .name = "content-type", .value = "application/json" },
                     .{ .name = "set-cookie", .value = cookie },
+                    .{ .name = "set-cookie", .value = auth.challengeCookie(&challenge_cookie_buf, .get, "", 0) },
                 },
             });
         }
@@ -611,34 +618,89 @@ fn fail(request: *std.http.Server.Request, status: std.http.Status, msg: []const
     try server.respondAndClose(request, status, msg);
 }
 
-/// Generates a challenge and records it as pending. Returns null after
-/// responding with an error.
-fn issueChallenge(auth: *Auth, request: *std.http.Server.Request, io: Io) !?[32]u8 {
-    var challenge: [32]u8 = undefined;
-    io.randomSecure(&challenge) catch |err| switch (err) {
+/// The two ceremonies, each with its own challenge cookie so one doesn't
+/// cancel the other.
+const Ceremony = enum {
+    create,
+    get,
+
+    fn cookieName(ceremony: Ceremony) []const u8 {
+        return switch (ceremony) {
+            .create => "webauthn_create",
+            .get => "webauthn_get",
+        };
+    }
+};
+
+/// The challenge cookie's content: a random nonce, then the expiry in unix
+/// seconds (big-endian). The challenge is the HMAC of the ceremony and this
+/// state, so the server stores nothing and only its own challenges verify.
+const ChallengeState = [24]u8;
+const challenge_state_b64_len = base64url.Encoder.calcSize(@sizeOf(ChallengeState));
+/// Fits `webauthn_create=<state>` with every attribute.
+const challenge_cookie_buf_len = 128;
+
+const IssuedChallenge = struct {
+    challenge: [HmacSha256.mac_length]u8,
+    /// The `Set-Cookie` value, in the caller's buffer.
+    cookie: []const u8,
+};
+
+/// Generates a challenge for `ceremony` and the cookie that binds it to this
+/// browser. Returns null after responding with an error.
+fn issueChallenge(auth: *const Auth, request: *std.http.Server.Request, io: Io, ceremony: Ceremony, cookie_buf: *[challenge_cookie_buf_len]u8) !?IssuedChallenge {
+    var state: ChallengeState = undefined;
+    io.randomSecure(state[0..16]) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         error.EntropyUnavailable => {
             try fail(request, .service_unavailable, "Entropy unavailable");
             return null;
         },
     };
+    const now = Io.Timestamp.now(io, .real).toSeconds();
+    std.mem.writeInt(i64, state[16..24], now + challenge_timeout_s, .big);
 
-    const now = Io.Timestamp.now(io, .real);
-    auth.mutex.lockUncancelable(io);
-    defer auth.mutex.unlock(io);
-
-    auth.evictExpiredChallenges(now);
-    if (auth.pending_challenges.capacity == auth.pending_challenges.items.len) {
-        _ = auth.pending_challenges.orderedRemove(0);
-    }
-    auth.pending_challenges.appendAssumeCapacity(.{ .challenge = challenge, .timestamp = now });
-    return challenge;
+    var state_b64: [challenge_state_b64_len]u8 = undefined;
+    _ = base64url.Encoder.encode(&state_b64, &state);
+    return .{
+        .challenge = auth.challengeMac(ceremony, &state),
+        .cookie = auth.challengeCookie(cookie_buf, ceremony, &state_b64, challenge_timeout_s),
+    };
 }
 
-fn consumeChallengeLocked(auth: *Auth, challenge: [32]u8, io: Io) bool {
-    auth.mutex.lockUncancelable(io);
-    defer auth.mutex.unlock(io);
-    return auth.consumeChallenge(challenge, Io.Timestamp.now(io, .real));
+fn challengeMac(auth: *const Auth, ceremony: Ceremony, state: *const ChallengeState) [HmacSha256.mac_length]u8 {
+    var mac: [HmacSha256.mac_length]u8 = undefined;
+    var hmac = HmacSha256.init(&auth.challenge_key);
+    hmac.update(ceremony.cookieName());
+    hmac.update(state);
+    hmac.final(&mac);
+    return mac;
+}
+
+/// `value` is the encoded state, or empty with `max_age` 0 to clear the
+/// cookie once its ceremony succeeds.
+fn challengeCookie(auth: *const Auth, buf: *[challenge_cookie_buf_len]u8, ceremony: Ceremony, value: []const u8, max_age: u32) []const u8 {
+    const secure: []const u8 = if (auth.config.secure_cookie) "; Secure" else "";
+    return std.fmt.bufPrint(buf, "{s}={s}; HttpOnly; SameSite=Strict; Path=/; Max-Age={d}{s}", .{ ceremony.cookieName(), value, max_age, secure }) catch unreachable;
+}
+
+/// The state in `ceremony`'s challenge cookie, if it is well-formed.
+fn readChallengeState(request: *std.http.Server.Request, ceremony: Ceremony) ?ChallengeState {
+    const value = findCookie(request, ceremony.cookieName()) orelse return null;
+    if (value.len != challenge_state_b64_len) return null;
+    var state: ChallengeState = undefined;
+    base64url.Decoder.decode(&state, value) catch return null;
+    return state;
+}
+
+/// Whether `challenge` is the one issued for `ceremony` with `state`, and
+/// hasn't expired at `now` (unix seconds). A challenge stays valid until it
+/// expires: nothing records that it was used, but success clears the cookie.
+fn checkChallenge(auth: *const Auth, ceremony: Ceremony, state: ?ChallengeState, challenge: [HmacSha256.mac_length]u8, now: i64) bool {
+    const st = state orelse return false;
+    const expected = auth.challengeMac(ceremony, &st);
+    if (!std.crypto.timing_safe.eql([HmacSha256.mac_length]u8, expected, challenge)) return false;
+    return now < std.mem.readInt(i64, st[16..24], .big);
 }
 
 /// Browsers send `Origin` on every POST, so a missing or foreign one means
@@ -724,33 +786,9 @@ fn validCookieDomain(domain: []const u8) bool {
     return true;
 }
 
-fn isExpired(timestamp: Io.Timestamp, now: Io.Timestamp) bool {
-    return timestamp.durationTo(now).nanoseconds > challenge_timeout.nanoseconds;
-}
-
-fn consumeChallenge(auth: *Auth, challenge: [32]u8, now: Io.Timestamp) bool {
-    for (auth.pending_challenges.items, 0..) |pending, i| {
-        if (std.mem.eql(u8, &pending.challenge, &challenge)) {
-            _ = auth.pending_challenges.orderedRemove(i);
-            return !isExpired(pending.timestamp, now);
-        }
-    }
-    return false;
-}
-
-fn evictExpiredChallenges(auth: *Auth, now: Io.Timestamp) void {
-    var i: usize = 0;
-    while (i < auth.pending_challenges.items.len) {
-        if (isExpired(auth.pending_challenges.items[i].timestamp, now)) {
-            _ = auth.pending_challenges.orderedRemove(i);
-        } else {
-            i += 1;
-        }
-    }
-}
-
 fn parseSessionToken(request: *std.http.Server.Request) ?[16]u8 {
-    const cookie_value = getSessionCookie(request) orelse return null;
+    const cookie_value = findCookie(request, "session") orelse return null;
+    if (cookie_value.len != 32) return null;
     var token: [16]u8 = undefined;
     for (0..16) |i| {
         token[i] = std.fmt.parseInt(u8, cookie_value[i * 2 ..][0..2], 16) catch return null;
@@ -779,57 +817,86 @@ const ClientData = struct {
     origin: []const u8,
 };
 
-fn getSessionCookie(request: *std.http.Server.Request) ?[]const u8 {
+/// The value of cookie `name`, from the first `Cookie` header that has it.
+fn findCookie(request: *std.http.Server.Request, name: []const u8) ?[]const u8 {
     var iter = request.iterateHeaders();
     while (iter.next()) |header| {
         if (std.ascii.eqlIgnoreCase(header.name, "cookie")) {
-            if (getSessionCookieValue(header.value)) |value| return value;
+            if (cookieValue(header.value, name)) |value| return value;
         }
     }
     return null;
 }
 
-fn getSessionCookieValue(header_value: []const u8) ?[]const u8 {
-    // Find session=<32 hex chars>, ensuring it's a full cookie name.
-    var search_from: usize = 0;
-    while (std.mem.indexOfPos(u8, header_value, search_from, "session=")) |pos| {
-        if (pos == 0 or (pos >= 2 and std.mem.eql(u8, header_value[pos - 2 .. pos], "; "))) {
-            const start = pos + "session=".len;
-            if (header_value.len >= start + 32) {
-                return header_value[start .. start + 32];
-            }
-        }
-        search_from = pos + 1;
+fn cookieValue(header_value: []const u8, name: []const u8) ?[]const u8 {
+    var pairs = std.mem.splitScalar(u8, header_value, ';');
+    while (pairs.next()) |pair| {
+        const p = std.mem.trimStart(u8, pair, " ");
+        if (p.len > name.len and p[name.len] == '=' and std.mem.startsWith(u8, p, name)) return p[name.len + 1 ..];
     }
     return null;
 }
 
-test "session cookie delimiter check handles match at byte offset one" {
-    try std.testing.expectEqual(null, getSessionCookieValue("xsession=0123456789abcdef0123456789abcdef"));
-}
-
-test "session cookie is accepted at the start or after a delimiter" {
+test "cookie lookup matches whole names only" {
     const token = "0123456789abcdef0123456789abcdef";
-    try std.testing.expectEqualStrings(token, getSessionCookieValue("session=" ++ token).?);
-    try std.testing.expectEqualStrings(token, getSessionCookieValue("other=x; session=" ++ token).?);
+    try std.testing.expectEqual(null, cookieValue("xsession=" ++ token, "session"));
+    try std.testing.expectEqual(null, cookieValue("session_old=1", "session"));
+    try std.testing.expectEqualStrings(token, cookieValue("session=" ++ token, "session").?);
+    try std.testing.expectEqualStrings(token, cookieValue("other=x; session=" ++ token, "session").?);
+    try std.testing.expectEqualStrings("b", cookieValue("webauthn_get=a;webauthn_create=b", "webauthn_create").?);
+    try std.testing.expectEqualStrings("", cookieValue("session=", "session").?);
 }
 
-fn parseAttestationObject(data: []const u8, auth_data_out: *[]const u8) bool {
+/// The `authData` of a `none` attestation object: `fmt` is "none" and
+/// `attStmt` the empty map. Attestation statements aren't verified, so any
+/// other format is refused rather than accepted unchecked. Creation options
+/// ask for `none`, which has browsers strip any statement first.
+fn parseAttestationObject(data: []const u8) error{ InvalidAttestationObject, UnsupportedAttestation }![]const u8 {
+    const empty_map = 0xa0;
     var iter: []const u8 = data;
-    const n_items = cbor.decodeMapHeader(&iter) catch return false;
+    const n_items = cbor.decodeMapHeader(&iter) catch return error.InvalidAttestationObject;
+    var fmt: ?[]const u8 = null;
+    var att_stmt = false;
+    var auth_data: ?[]const u8 = null;
     for (0..n_items) |_| {
         var key: []const u8 = undefined;
-        if (!(cbor.matchString(&iter, &key) catch return false)) return false;
-        if (std.mem.eql(u8, key, "authData")) {
-            var val: []const u8 = undefined;
-            if (!(cbor.matchString(&iter, &val) catch return false)) return false;
-            auth_data_out.* = val;
-            return true;
+        if (!(cbor.matchString(&iter, &key) catch return error.InvalidAttestationObject)) return error.InvalidAttestationObject;
+        if (std.mem.eql(u8, key, "fmt")) {
+            if (fmt != null) return error.InvalidAttestationObject;
+            fmt = readBytes(&iter) orelse return error.InvalidAttestationObject;
+        } else if (std.mem.eql(u8, key, "attStmt")) {
+            if (att_stmt) return error.InvalidAttestationObject;
+            if (iter.len == 0 or iter[0] != empty_map) return error.UnsupportedAttestation;
+            iter = iter[1..];
+            att_stmt = true;
+        } else if (std.mem.eql(u8, key, "authData")) {
+            if (auth_data != null) return error.InvalidAttestationObject;
+            auth_data = readBytes(&iter) orelse return error.InvalidAttestationObject;
         } else {
-            cbor.skipValue(&iter) catch return false;
+            cbor.skipValue(&iter) catch return error.InvalidAttestationObject;
         }
     }
-    return false;
+    if (!att_stmt) return error.InvalidAttestationObject;
+    const format = fmt orelse return error.InvalidAttestationObject;
+    if (!std.mem.eql(u8, format, "none")) return error.UnsupportedAttestation;
+    return auth_data orelse error.InvalidAttestationObject;
+}
+
+test "attestation must be none with an empty statement" {
+    // {"fmt": "none", "attStmt": {}, "authData": h'0102'}
+    const none = "\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x42\x01\x02";
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, try parseAttestationObject(none));
+
+    // fmt "packed", with and without a statement.
+    try std.testing.expectError(error.UnsupportedAttestation, parseAttestationObject("\xa3\x63fmt\x66packed\x67attStmt\xa0\x68authData\x42\x01\x02"));
+    try std.testing.expectError(error.UnsupportedAttestation, parseAttestationObject("\xa3\x63fmt\x64none\x67attStmt\xa1\x63alg\x26\x68authData\x42\x01\x02"));
+    // attStmt null, which decodeMapHeader would read as an empty map.
+    try std.testing.expectError(error.UnsupportedAttestation, parseAttestationObject("\xa3\x63fmt\x64none\x67attStmt\xf6\x68authData\x42\x01\x02"));
+    // Missing attStmt, then a repeated fmt.
+    try std.testing.expectError(error.InvalidAttestationObject, parseAttestationObject("\xa2\x63fmt\x64none\x68authData\x42\x01\x02"));
+    try std.testing.expectError(error.InvalidAttestationObject, parseAttestationObject("\xa4\x63fmt\x64none\x63fmt\x64none\x67attStmt\xa0\x68authData\x42\x01\x02"));
+    // Truncated in the middle of authData.
+    try std.testing.expectError(error.InvalidAttestationObject, parseAttestationObject("\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x42\x01"));
 }
 
 const CoseKey = enum(i64) {
@@ -910,26 +977,25 @@ fn readBytes(iter: *[]const u8) ?[]const u8 {
 }
 
 test "init rejects cookie domains that would overflow or inject into Set-Cookie" {
-    var mutex: Io.Mutex = .init;
     var auth: Auth = undefined;
     const base: Config = .{ .app_name = "t", .origin = "https://example.com", .rp_id = "example.com" };
 
     var cfg = base;
     cfg.cookie_domain = "example.com; Path=/evil";
-    try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, &mutex));
+    try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, std.testing.io));
     for ([_][]const u8{ "", "example..com", "example.com.", "-example.com", "example-.com", "." }) |bad| {
         cfg.cookie_domain = bad;
-        try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, &mutex));
+        try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, std.testing.io));
     }
     var long_label: [64]u8 = @splat('a');
     cfg.cookie_domain = &long_label;
-    try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, &mutex));
+    try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, std.testing.io));
     const too_long = testDomain(max_cookie_domain_len + 1);
     cfg.cookie_domain = &too_long;
-    try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, &mutex));
+    try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, std.testing.io));
     for ([_][]const u8{ "sub.example.com", ".example.com", "localhost", "a-b.example.com" }) |good| {
         cfg.cookie_domain = good;
-        try auth.init(cfg, &mutex);
+        try auth.init(cfg, std.testing.io);
     }
 }
 
@@ -942,11 +1008,10 @@ fn testDomain(comptime len: usize) [len]u8 {
 }
 
 test "session cookie fits the longest accepted domain" {
-    var mutex: Io.Mutex = .init;
     var auth: Auth = undefined;
     const domain_buf = testDomain(max_cookie_domain_len);
     const domain: []const u8 = &domain_buf;
-    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x", .cookie_domain = domain }, &mutex);
+    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x", .cookie_domain = domain }, std.testing.io);
 
     var buf: [cookie_buf_len]u8 = undefined;
     const cookie = auth.sessionCookie(&buf, "0123456789abcdef0123456789abcdef", auth.cookieMaxAge());
@@ -955,9 +1020,8 @@ test "session cookie fits the longest accepted domain" {
 }
 
 test "clearing cookie repeats Domain and Secure" {
-    var mutex: Io.Mutex = .init;
     var auth: Auth = undefined;
-    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x", .cookie_domain = "example.com" }, &mutex);
+    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x", .cookie_domain = "example.com" }, std.testing.io);
 
     var buf: [cookie_buf_len]u8 = undefined;
     try std.testing.expectEqualStrings(
@@ -976,7 +1040,6 @@ test "JSON content type accepts parameters and rejects form encodings" {
 
 const TestSessions = struct {
     auth: Auth,
-    mutex: Io.Mutex = .init,
     db: Database,
     qs: Queries,
 
@@ -987,7 +1050,7 @@ const TestSessions = struct {
     fn init(ts: *TestSessions) !void {
         ts.* = .{ .auth = undefined, .db = Database.init(Database.tables, std.testing.allocator, ":memory:"), .qs = undefined };
         errdefer ts.db.close();
-        try ts.auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x" }, &ts.mutex);
+        try ts.auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x" }, std.testing.io);
         try ts.db.conn.execNoArgs("INSERT INTO credentials (id, cred_id, public_key) VALUES (7, X'01', X'02')");
         ts.qs = ts.db.initQueries(Queries);
     }
@@ -1120,26 +1183,63 @@ test "creating a session deletes expired ones" {
 }
 
 test "init rejects session lifetimes it can't honour" {
-    var mutex: Io.Mutex = .init;
     var auth: Auth = undefined;
     var cfg: Config = .{ .app_name = "t", .origin = "https://x", .rp_id = "x" };
     cfg.session_idle_timeout = .fromSeconds(std.time.s_per_day);
-    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, &mutex));
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, std.testing.io));
     // The cutoffs use whole seconds, so this is still exactly a day.
     cfg.session_idle_timeout = .fromNanoseconds(std.time.ns_per_day + std.time.ns_per_s - 1);
-    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, &mutex));
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, std.testing.io));
     cfg.session_idle_timeout = .fromSeconds(std.time.s_per_day + 1);
-    try auth.init(cfg, &mutex);
+    try auth.init(cfg, std.testing.io);
     cfg.session_max_age = .fromSeconds(0);
-    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, &mutex));
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, std.testing.io));
     cfg.session_max_age = .fromSeconds(std.math.maxInt(u32) + 1);
-    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, &mutex));
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, std.testing.io));
     cfg.session_max_age = .max;
-    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, &mutex));
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, std.testing.io));
     cfg.session_max_age = .fromSeconds(std.math.maxInt(u32));
-    try auth.init(cfg, &mutex);
+    try auth.init(cfg, std.testing.io);
     cfg.session_idle_timeout = .max;
-    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, &mutex));
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, std.testing.io));
     cfg.session_idle_timeout = .fromSeconds(std.math.maxInt(u32) + 1); // longer than the cap
-    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, &mutex));
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, std.testing.io));
+}
+
+test "a challenge verifies only with its own cookie, ceremony and key, until it expires" {
+    var auth: Auth = undefined;
+    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x" }, std.testing.io);
+    var state: ChallengeState = @splat(7);
+    const expiry: i64 = 1_700_000_000;
+    std.mem.writeInt(i64, state[16..24], expiry, .big);
+    const challenge = auth.challengeMac(.get, &state);
+
+    try std.testing.expect(auth.checkChallenge(.get, state, challenge, expiry - 1));
+    try std.testing.expect(!auth.checkChallenge(.get, state, challenge, expiry));
+    try std.testing.expect(!auth.checkChallenge(.create, state, challenge, expiry - 1));
+    try std.testing.expect(!auth.checkChallenge(.get, null, challenge, expiry - 1));
+
+    // A later expiry in the cookie no longer matches the challenge.
+    var extended = state;
+    std.mem.writeInt(i64, extended[16..24], expiry + 3600, .big);
+    try std.testing.expect(!auth.checkChallenge(.get, extended, challenge, expiry));
+
+    var other: Auth = undefined;
+    try other.init(auth.config, std.testing.io);
+    try std.testing.expect(!other.checkChallenge(.get, state, challenge, expiry - 1));
+}
+
+test "challenge cookie fits its buffer and clears with the same attributes" {
+    var auth: Auth = undefined;
+    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x" }, std.testing.io);
+    var buf: [challenge_cookie_buf_len]u8 = undefined;
+    const value: [challenge_state_b64_len]u8 = @splat('A');
+    try std.testing.expectEqualStrings(
+        "webauthn_create=" ++ value ++ "; HttpOnly; SameSite=Strict; Path=/; Max-Age=300; Secure",
+        auth.challengeCookie(&buf, .create, &value, challenge_timeout_s),
+    );
+    try std.testing.expectEqualStrings(
+        "webauthn_get=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure",
+        auth.challengeCookie(&buf, .get, "", 0),
+    );
 }

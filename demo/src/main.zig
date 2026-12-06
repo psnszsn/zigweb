@@ -32,8 +32,6 @@ pub fn main(init: std.process.Init) !void {
     const pool = try Pool.init(.{ .size = 8, .path = "demo.db", .gpa = init.gpa });
     defer pool.deinit();
 
-    var mutex: Io.Mutex = .init;
-
     const is_debug = @import("builtin").mode == .debug;
     const bypass_login = @import("build_options").bypass_login;
     var auth: zigweb.Auth = undefined;
@@ -43,7 +41,7 @@ pub fn main(init: std.process.Init) !void {
         .rp_id = if (is_debug) "localhost" else "demo.example.com",
         .debug_bypass = bypass_login,
         .secure_cookie = !is_debug,
-    }, &mutex);
+    }, io);
 
     if (bypass_login) {
         const slot = try pool.acquire(io);
