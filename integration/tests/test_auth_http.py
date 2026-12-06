@@ -138,7 +138,7 @@ def forged_registration(cred_id: bytes, fmt="none", att_stmt=None, extra=None):
         + cred_id
         + cose_key
     )
-    attestation = cbor({"fmt": fmt, "attStmt": att_stmt or {}, "authData": auth_data, **(extra or {})})
+    attestation = cbor({"fmt": fmt, "attStmt": {} if att_stmt is None else att_stmt, "authData": auth_data, **(extra or {})})
     return {
         "id": b64url(cred_id),
         "clientDataJSON": b64url(client_data),

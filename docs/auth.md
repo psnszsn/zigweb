@@ -48,11 +48,11 @@ grep -n -A4 'switch (inserted)' src/auth.zig
 ```
 
 ```output
-285:            switch (inserted) {
-286-                .ok => {},
-287-                .duplicate => return fail(request, .conflict, "Credential already registered"),
-288-                .failed => return fail(request, .internal_server_error, "Internal Server Error"),
-289-            }
+287:            switch (inserted) {
+288-                .ok => {},
+289-                .duplicate => return fail(request, .conflict, "Credential already registered"),
+290-                .failed => return fail(request, .internal_server_error, "Internal Server Error"),
+291-            }
 ```
 
 ## 2. Login
@@ -78,18 +78,18 @@ grep -n -B1 -A3 'io.randomSecure(&token)' src/auth.zig
 ```
 
 ```output
-478-            var token: [16]u8 = undefined;
-479:            io.randomSecure(&token) catch |err| switch (err) {
-480-                error.Canceled => return error.Canceled,
-481-                error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
-482-            };
+480-            var token: [16]u8 = undefined;
+481:            io.randomSecure(&token) catch |err| switch (err) {
+482-                error.Canceled => return error.Canceled,
+483-                error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
+484-            };
 ```
 
 The session cookie is `HttpOnly; SameSite=Lax; Path=/`, plus `Secure` unless `secure_cookie = false`. With `cookie_domain` set it also carries `Domain=`, which shares the token with every matching subdomain. Combined with open registration, a subdomain gate that only checks for a session admits anyone who registers.
 
 ## 3. Challenges
 
-Each challenge endpoint sets a cookie holding a random nonce and an expiry five minutes out. The challenge itself is the HMAC-SHA256 of the ceremony and that cookie, under a key drawn at `init`, so the server stores nothing. Registration and login use separate cookies (`webauthn_create`, `webauthn_get`), so a login doesn't cancel a registration. Two ceremonies of the same kind in one browser do: the second challenge's cookie replaces the first, so the first fails. The response is `Cache-Control: no-store`, so no cache hands one challenge to two browsers:
+Each challenge endpoint sets a cookie holding a random nonce and an expiry five minutes out. The challenge itself is the HMAC-SHA256 of the ceremony and that cookie, under a key drawn at `init`, so the server stores nothing. Registration and login use separate cookies (`webauthn_create`, `webauthn_get`), so a login doesn't cancel a registration. Two overlapping ceremonies of the same kind in one browser can: the second challenge's cookie replaces the first, and the first one to succeed clears the cookie, so either may fail. The response is `Cache-Control: no-store`, so no cache hands one challenge to two browsers:
 
 ```bash
 curl -sv http://localhost:8080/auth/login-challenge 2>&1 | tr -d '\r' | grep -E '^< (cache-control|set-cookie)' | sed -E 's/=[A-Za-z0-9_-]{32};/=<state>;/'
@@ -107,13 +107,13 @@ grep -n -A6 '^fn checkChallenge' src/auth.zig
 ```
 
 ```output
-706:fn checkChallenge(auth: *const Auth, ceremony: Ceremony, state: ?ChallengeState, challenge: [HmacSha256.mac_length]u8, now: i64) bool {
-707-    const st = state orelse return false;
-708-    const expected = auth.challengeMac(ceremony, &st);
-709-    if (!std.crypto.timing_safe.eql([HmacSha256.mac_length]u8, expected, challenge)) return false;
-710-    return now < std.mem.readInt(i64, st[16..24], .big);
-711-}
-712-
+708:fn checkChallenge(auth: *const Auth, ceremony: Ceremony, state: ?ChallengeState, challenge: [HmacSha256.mac_length]u8, now: i64) bool {
+709-    const st = state orelse return false;
+710-    const expected = auth.challengeMac(ceremony, &st);
+711-    if (!std.crypto.timing_safe.eql([HmacSha256.mac_length]u8, expected, challenge)) return false;
+712-    return now < std.mem.readInt(i64, st[16..24], .big);
+713-}
+714-
 ```
 
 Success clears the cookie, but nothing records that a challenge was used: until it expires, a captured ceremony and its cookie verify again. The key is drawn by each `init`, so a restart fails the ceremonies in flight, and both requests of a ceremony must reach the same `Auth`.
@@ -127,29 +127,29 @@ grep -n -A22 '^fn findSession' src/auth.zig
 ```
 
 ```output
-597:fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, now: i64) ?i64 {
-598-    const hash = hashToken(token);
-599-    // The row is reset before the write below, so no read snapshot is open.
-600-    const credential, const created, const last_seen = blk: {
-601-        const row = qs.select_session.run(@src(), db, .{zqlite.blob(&hash)}) orelse return null;
-602-        defer row.deinit();
-603-        break :blk .{ row.get(.credential), row.get(.created), row.get(.last_seen) };
-604-    };
-605-    const cut = auth.cutoffs(now);
-606-    if (last_seen <= cut.idle or created <= cut.age) return null;
-607-    if (now - last_seen >= last_seen_interval_s) {
-608-        // The session is valid either way; a missed write only means the
-609-        // idle timeout counts from the previous one.
-610-        qs.touch_session.run(@src(), db, .{
-611-            .now = now,
-612-            .hash = zqlite.blob(&hash),
-613-            .touch_cutoff = now - last_seen_interval_s,
-614-        }) catch {
-615-            log.err("touch session failed: {s}", .{db.conn.lastError()});
-616-        };
-617-    }
-618-    return credential;
-619-}
+599:fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, now: i64) ?i64 {
+600-    const hash = hashToken(token);
+601-    // The row is reset before the write below, so no read snapshot is open.
+602-    const credential, const created, const last_seen = blk: {
+603-        const row = qs.select_session.run(@src(), db, .{zqlite.blob(&hash)}) orelse return null;
+604-        defer row.deinit();
+605-        break :blk .{ row.get(.credential), row.get(.created), row.get(.last_seen) };
+606-    };
+607-    const cut = auth.cutoffs(now);
+608-    if (last_seen <= cut.idle or created <= cut.age) return null;
+609-    if (now - last_seen >= last_seen_interval_s) {
+610-        // The session is valid either way; a missed write only means the
+611-        // idle timeout counts from the previous one.
+612-        qs.touch_session.run(@src(), db, .{
+613-            .now = now,
+614-            .hash = zqlite.blob(&hash),
+615-            .touch_cutoff = now - last_seen_interval_s,
+616-        }) catch {
+617-            log.err("touch session failed: {s}", .{db.conn.lastError()});
+618-        };
+619-    }
+620-    return credential;
+621-}
 ```
 
 Expired rows are deleted at login: each new session first deletes every expired one, so the table holds the live sessions plus any that expired since the last login.
@@ -187,7 +187,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8080/auth/logi
 415
 ```
 
-`Expect: 100-continue` is honoured (in any letter case). Any other expectation gets `417`, before the handler issues a challenge or deletes a session. Any response sent over an unread body closes the connection instead of draining it, and doesn't send `100 Continue` first. Error responses close too:
+`Expect: 100-continue` is honoured (in any letter case). Any other expectation gets `417`, before the handler issues a challenge, refuses a closed registration, or deletes a session. Any response sent over an unread body closes the connection instead of draining it, and doesn't send `100 Continue` first. Error responses close too:
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8080/auth/login -H 'Origin: http://localhost:8080' -H 'Content-Type: application/json' -H 'Expect: something-else' -d '{}'
