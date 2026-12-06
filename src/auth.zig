@@ -81,443 +81,452 @@ pub fn init(auth: *Auth, cfg: Config, mtx: *Io.Mutex) InitError!void {
     auth.pending_challenges = ChallengeList.initBuffer(&auth.challenge_buf);
 }
 
-/// Per-request context: the `Auth` instance and where to borrow a database
-/// connection. Handlers borrow one only around their statements, never
-/// while reading the request body or writing the response, so a slow
-/// client doesn't hold a connection.
-pub const Ctx = struct {
-    auth: *Auth,
-    db: Database.Lender(Queries),
+/// Per-request context: the `Auth` instance and the app's database pool.
+/// `field` names the pool's statements field that holds `Auth.Queries`.
+/// Handlers take a slot only around their statements, never while reading
+/// the request body or writing the response, so a slow client doesn't hold
+/// a connection.
+pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Pool.Slot, "qs"))) type {
+    return struct {
+        const Self = @This();
 
-    pub fn handleRegisterChallenge(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
-        const auth = ctx.auth;
-        if (!try server.checkExpect(request)) return;
-        const challenge = try auth.issueChallenge(request, io) orelse return;
+        auth: *Auth,
+        pool: *Pool,
 
-        var challenge_b64_buf: [64]u8 = undefined;
-        const challenge_b64 = base64url.Encoder.encode(&challenge_b64_buf, &challenge);
+        fn queries(slot: *Pool.Slot) *const Queries {
+            return &@field(slot.qs, @tagName(field));
+        }
 
-        var write_buf: [4096]u8 = undefined;
-        var body_writer = try request.respondStreaming(&write_buf, .{
-            .respond_options = .{
-                .keep_alive = server.keepAliveOverUnreadBody(request),
+        pub fn handleRegisterChallenge(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
+            const auth = ctx.auth;
+            if (!try server.checkExpect(request)) return;
+            const challenge = try auth.issueChallenge(request, io) orelse return;
+
+            var challenge_b64_buf: [64]u8 = undefined;
+            const challenge_b64 = base64url.Encoder.encode(&challenge_b64_buf, &challenge);
+
+            var write_buf: [4096]u8 = undefined;
+            var body_writer = try request.respondStreaming(&write_buf, .{
+                .respond_options = .{
+                    .keep_alive = server.keepAliveOverUnreadBody(request),
+                    .extra_headers = &.{
+                        .{ .name = "content-type", .value = "application/json" },
+                    },
+                },
+            });
+
+            try body_writer.writer.print(
+                \\{{"challenge":"{s}","rp":{{"name":{f},"id":{f}}},"pubKeyCredParams":[{{"type":"public-key","alg":-7}}],"authenticatorSelection":{{"userVerification":"preferred","residentKey":"preferred"}},"user":{{"id":"{s}","name":"user","displayName":"User"}}}}
+            , .{ challenge_b64, std.json.fmt(auth.config.app_name, .{}), std.json.fmt(auth.config.rp_id, .{}), challenge_b64 });
+            try body_writer.end();
+        }
+
+        pub fn handleRegister(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
+            const auth = ctx.auth;
+            var read_buf: [4096]u8 = undefined;
+            var body_buf: [4096]u8 = undefined;
+            const body = try auth.readJsonPost(request, &read_buf, &body_buf) orelse return;
+
+            const parsed = std.json.parseFromSlice(RegisterRequest, std.heap.smp_allocator, body, .{ .ignore_unknown_fields = true }) catch {
+                return fail(request, .bad_request, "Invalid JSON");
+            };
+            defer parsed.deinit();
+            const reg = parsed.value;
+
+            // Decode clientDataJSON
+            var client_data_raw: [1024]u8 = undefined;
+            const client_data_len = base64url.Decoder.calcSizeForSlice(reg.clientDataJSON) catch {
+                return fail(request, .bad_request, "Invalid base64");
+            };
+            if (client_data_len > client_data_raw.len) {
+                return fail(request, .bad_request, "clientDataJSON too large");
+            }
+            base64url.Decoder.decode(&client_data_raw, reg.clientDataJSON) catch {
+                return fail(request, .bad_request, "Invalid base64");
+            };
+            const client_data_json = client_data_raw[0..client_data_len];
+
+            // Parse and verify clientDataJSON
+            const client_data = std.json.parseFromSlice(ClientData, std.heap.smp_allocator, client_data_json, .{ .ignore_unknown_fields = true }) catch {
+                return fail(request, .bad_request, "Invalid clientDataJSON");
+            };
+            defer client_data.deinit();
+
+            if (!std.mem.eql(u8, client_data.value.type, "webauthn.create")) {
+                return fail(request, .bad_request, "Wrong type");
+            }
+            if (!std.mem.eql(u8, client_data.value.origin, auth.config.origin)) {
+                return fail(request, .bad_request, "Wrong origin");
+            }
+
+            // Verify challenge
+            var challenge_raw: [32]u8 = undefined;
+            const chal_len = base64url.Decoder.calcSizeForSlice(client_data.value.challenge) catch {
+                return fail(request, .bad_request, "Invalid challenge base64");
+            };
+            if (chal_len != 32) {
+                return fail(request, .bad_request, "Invalid challenge length");
+            }
+            base64url.Decoder.decode(&challenge_raw, client_data.value.challenge) catch {
+                return fail(request, .bad_request, "Invalid challenge base64");
+            };
+
+            // Decode attestationObject (CBOR)
+            var att_raw: [2048]u8 = undefined;
+            const att_len = base64url.Decoder.calcSizeForSlice(reg.attestationObject) catch {
+                return fail(request, .bad_request, "Invalid attestation base64");
+            };
+            if (att_len > att_raw.len) {
+                return fail(request, .bad_request, "attestationObject too large");
+            }
+            base64url.Decoder.decode(&att_raw, reg.attestationObject) catch {
+                return fail(request, .bad_request, "Invalid attestation base64");
+            };
+            const att_bytes = att_raw[0..att_len];
+
+            // Parse CBOR attestation object to extract authData
+            var auth_data_slice: []const u8 = undefined;
+            const att_parsed = parseAttestationObject(att_bytes, &auth_data_slice);
+            if (!att_parsed) {
+                return fail(request, .bad_request, "Invalid attestation object");
+            }
+
+            // Parse authData: rpIdHash(32) + flags(1) + signCount(4) + aaguid(16) + credIdLen(2) + credId + coseKey
+            if (auth_data_slice.len < 55) {
+                return fail(request, .bad_request, "authData too short");
+            }
+
+            // Verify rpIdHash
+            var expected_rp_hash: [32]u8 = undefined;
+            Sha256.hash(auth.config.rp_id, &expected_rp_hash, .{});
+            if (!std.mem.eql(u8, auth_data_slice[0..32], &expected_rp_hash)) {
+                return fail(request, .bad_request, "rpIdHash mismatch");
+            }
+
+            // Verify flags: UP (bit 0) and AT (bit 6) must be set for registration
+            const flags = auth_data_slice[32];
+            if (flags & 0x41 != 0x41) {
+                return fail(request, .bad_request, "Missing UP or AT flag");
+            }
+
+            // aaguid at offset 37..53, credIdLen at 53..55
+            const cred_id_len = std.mem.readInt(u16, auth_data_slice[53..55], .big);
+            const cred_data_start: usize = 55;
+            const cred_data_end = cred_data_start + cred_id_len;
+
+            if (cred_id_len == 0 or cred_id_len > max_cred_id_len) {
+                return fail(request, .bad_request, "Invalid credential ID length");
+            }
+            if (auth_data_slice.len < cred_data_end) {
+                return fail(request, .bad_request, "authData truncated");
+            }
+
+            const cred_id_bytes = auth_data_slice[cred_data_start..cred_data_end];
+            const cose_key_bytes = auth_data_slice[cred_data_end..];
+
+            // Parse COSE key to get public key
+            const pub_key = parseCoseKey(cose_key_bytes) catch {
+                return fail(request, .bad_request, "Invalid COSE key");
+            };
+
+            // Serialize public key to SEC1 uncompressed (65 bytes)
+            const sec1 = pub_key.toUncompressedSec1();
+
+            if (!auth.consumeChallengeLocked(challenge_raw, io)) {
+                return fail(request, .bad_request, "Unknown challenge");
+            }
+
+            const Inserted = enum { ok, duplicate, failed };
+            const inserted: Inserted = blk: {
+                const slot = try ctx.pool.acquire(io);
+                defer ctx.pool.release(io, slot);
+                queries(slot).insert_credential.run(@src(), slot.db, .{
+                    zqlite.blob(cred_id_bytes),
+                    zqlite.blob(&sec1),
+                }) catch |err| {
+                    if (err == error.ConstraintUnique) break :blk .duplicate;
+                    log.err("insert credential failed: {s}", .{slot.db.conn.lastError()});
+                    break :blk .failed;
+                };
+                break :blk .ok;
+            };
+            switch (inserted) {
+                .ok => {},
+                .duplicate => return fail(request, .conflict, "Credential already registered"),
+                .failed => return fail(request, .internal_server_error, "Internal Server Error"),
+            }
+
+            log.info("Registered credential ({} bytes)", .{cred_id_bytes.len});
+
+            try request.respond("{\"ok\":true}", .{
                 .extra_headers = &.{
                     .{ .name = "content-type", .value = "application/json" },
                 },
-            },
-        });
-
-        try body_writer.writer.print(
-            \\{{"challenge":"{s}","rp":{{"name":{f},"id":{f}}},"pubKeyCredParams":[{{"type":"public-key","alg":-7}}],"authenticatorSelection":{{"userVerification":"preferred","residentKey":"preferred"}},"user":{{"id":"{s}","name":"user","displayName":"User"}}}}
-        , .{ challenge_b64, std.json.fmt(auth.config.app_name, .{}), std.json.fmt(auth.config.rp_id, .{}), challenge_b64 });
-        try body_writer.end();
-    }
-
-    pub fn handleRegister(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
-        const auth = ctx.auth;
-        var read_buf: [4096]u8 = undefined;
-        var body_buf: [4096]u8 = undefined;
-        const body = try auth.readJsonPost(request, &read_buf, &body_buf) orelse return;
-
-        const parsed = std.json.parseFromSlice(RegisterRequest, std.heap.smp_allocator, body, .{ .ignore_unknown_fields = true }) catch {
-            return fail(request, .bad_request, "Invalid JSON");
-        };
-        defer parsed.deinit();
-        const reg = parsed.value;
-
-        // Decode clientDataJSON
-        var client_data_raw: [1024]u8 = undefined;
-        const client_data_len = base64url.Decoder.calcSizeForSlice(reg.clientDataJSON) catch {
-            return fail(request, .bad_request, "Invalid base64");
-        };
-        if (client_data_len > client_data_raw.len) {
-            return fail(request, .bad_request, "clientDataJSON too large");
-        }
-        base64url.Decoder.decode(&client_data_raw, reg.clientDataJSON) catch {
-            return fail(request, .bad_request, "Invalid base64");
-        };
-        const client_data_json = client_data_raw[0..client_data_len];
-
-        // Parse and verify clientDataJSON
-        const client_data = std.json.parseFromSlice(ClientData, std.heap.smp_allocator, client_data_json, .{ .ignore_unknown_fields = true }) catch {
-            return fail(request, .bad_request, "Invalid clientDataJSON");
-        };
-        defer client_data.deinit();
-
-        if (!std.mem.eql(u8, client_data.value.type, "webauthn.create")) {
-            return fail(request, .bad_request, "Wrong type");
-        }
-        if (!std.mem.eql(u8, client_data.value.origin, auth.config.origin)) {
-            return fail(request, .bad_request, "Wrong origin");
+            });
         }
 
-        // Verify challenge
-        var challenge_raw: [32]u8 = undefined;
-        const chal_len = base64url.Decoder.calcSizeForSlice(client_data.value.challenge) catch {
-            return fail(request, .bad_request, "Invalid challenge base64");
-        };
-        if (chal_len != 32) {
-            return fail(request, .bad_request, "Invalid challenge length");
-        }
-        base64url.Decoder.decode(&challenge_raw, client_data.value.challenge) catch {
-            return fail(request, .bad_request, "Invalid challenge base64");
-        };
+        pub fn handleLoginChallenge(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
+            const auth = ctx.auth;
+            if (!try server.checkExpect(request)) return;
+            const challenge = try auth.issueChallenge(request, io) orelse return;
 
-        // Decode attestationObject (CBOR)
-        var att_raw: [2048]u8 = undefined;
-        const att_len = base64url.Decoder.calcSizeForSlice(reg.attestationObject) catch {
-            return fail(request, .bad_request, "Invalid attestation base64");
-        };
-        if (att_len > att_raw.len) {
-            return fail(request, .bad_request, "attestationObject too large");
-        }
-        base64url.Decoder.decode(&att_raw, reg.attestationObject) catch {
-            return fail(request, .bad_request, "Invalid attestation base64");
-        };
-        const att_bytes = att_raw[0..att_len];
+            var challenge_b64_buf: [64]u8 = undefined;
+            const challenge_b64 = base64url.Encoder.encode(&challenge_b64_buf, &challenge);
 
-        // Parse CBOR attestation object to extract authData
-        var auth_data_slice: []const u8 = undefined;
-        const att_parsed = parseAttestationObject(att_bytes, &auth_data_slice);
-        if (!att_parsed) {
-            return fail(request, .bad_request, "Invalid attestation object");
-        }
-
-        // Parse authData: rpIdHash(32) + flags(1) + signCount(4) + aaguid(16) + credIdLen(2) + credId + coseKey
-        if (auth_data_slice.len < 55) {
-            return fail(request, .bad_request, "authData too short");
-        }
-
-        // Verify rpIdHash
-        var expected_rp_hash: [32]u8 = undefined;
-        Sha256.hash(auth.config.rp_id, &expected_rp_hash, .{});
-        if (!std.mem.eql(u8, auth_data_slice[0..32], &expected_rp_hash)) {
-            return fail(request, .bad_request, "rpIdHash mismatch");
-        }
-
-        // Verify flags: UP (bit 0) and AT (bit 6) must be set for registration
-        const flags = auth_data_slice[32];
-        if (flags & 0x41 != 0x41) {
-            return fail(request, .bad_request, "Missing UP or AT flag");
-        }
-
-        // aaguid at offset 37..53, credIdLen at 53..55
-        const cred_id_len = std.mem.readInt(u16, auth_data_slice[53..55], .big);
-        const cred_data_start: usize = 55;
-        const cred_data_end = cred_data_start + cred_id_len;
-
-        if (cred_id_len == 0 or cred_id_len > max_cred_id_len) {
-            return fail(request, .bad_request, "Invalid credential ID length");
-        }
-        if (auth_data_slice.len < cred_data_end) {
-            return fail(request, .bad_request, "authData truncated");
-        }
-
-        const cred_id_bytes = auth_data_slice[cred_data_start..cred_data_end];
-        const cose_key_bytes = auth_data_slice[cred_data_end..];
-
-        // Parse COSE key to get public key
-        const pub_key = parseCoseKey(cose_key_bytes) catch {
-            return fail(request, .bad_request, "Invalid COSE key");
-        };
-
-        // Serialize public key to SEC1 uncompressed (65 bytes)
-        const sec1 = pub_key.toUncompressedSec1();
-
-        if (!auth.consumeChallengeLocked(challenge_raw, io)) {
-            return fail(request, .bad_request, "Unknown challenge");
-        }
-
-        const Inserted = enum { ok, duplicate, failed };
-        const inserted: Inserted = blk: {
-            const lease = try ctx.db.acquire(io);
-            defer ctx.db.release(io, lease);
-            lease.qs.insert_credential.run(@src(), lease.db, .{
-                zqlite.blob(cred_id_bytes),
-                zqlite.blob(&sec1),
-            }) catch |err| {
-                if (err == error.ConstraintUnique) break :blk .duplicate;
-                log.err("insert credential failed: {s}", .{lease.db.conn.lastError()});
-                break :blk .failed;
-            };
-            break :blk .ok;
-        };
-        switch (inserted) {
-            .ok => {},
-            .duplicate => return fail(request, .conflict, "Credential already registered"),
-            .failed => return fail(request, .internal_server_error, "Internal Server Error"),
-        }
-
-        log.info("Registered credential ({} bytes)", .{cred_id_bytes.len});
-
-        try request.respond("{\"ok\":true}", .{
-            .extra_headers = &.{
-                .{ .name = "content-type", .value = "application/json" },
-            },
-        });
-    }
-
-    pub fn handleLoginChallenge(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
-        const auth = ctx.auth;
-        if (!try server.checkExpect(request)) return;
-        const challenge = try auth.issueChallenge(request, io) orelse return;
-
-        var challenge_b64_buf: [64]u8 = undefined;
-        const challenge_b64 = base64url.Encoder.encode(&challenge_b64_buf, &challenge);
-
-        var write_buf: [4096]u8 = undefined;
-        var body_writer = try request.respondStreaming(&write_buf, .{
-            .respond_options = .{
-                .keep_alive = server.keepAliveOverUnreadBody(request),
-                .extra_headers = &.{
-                    .{ .name = "content-type", .value = "application/json" },
+            var write_buf: [4096]u8 = undefined;
+            var body_writer = try request.respondStreaming(&write_buf, .{
+                .respond_options = .{
+                    .keep_alive = server.keepAliveOverUnreadBody(request),
+                    .extra_headers = &.{
+                        .{ .name = "content-type", .value = "application/json" },
+                    },
                 },
-            },
-        });
+            });
 
-        try body_writer.writer.print(
-            \\{{"challenge":"{s}","rpId":{f},"userVerification":"preferred"}}
-        , .{ challenge_b64, std.json.fmt(auth.config.rp_id, .{}) });
-        try body_writer.end();
-    }
-
-    pub fn handleLogin(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
-        const auth = ctx.auth;
-        var read_buf: [4096]u8 = undefined;
-        var body_buf: [4096]u8 = undefined;
-        const body = try auth.readJsonPost(request, &read_buf, &body_buf) orelse return;
-
-        const parsed = std.json.parseFromSlice(LoginRequest, std.heap.smp_allocator, body, .{ .ignore_unknown_fields = true }) catch {
-            return fail(request, .bad_request, "Invalid JSON");
-        };
-        defer parsed.deinit();
-        const login = parsed.value;
-
-        // Decode clientDataJSON
-        var client_data_raw: [1024]u8 = undefined;
-        const client_data_len = base64url.Decoder.calcSizeForSlice(login.clientDataJSON) catch {
-            return fail(request, .bad_request, "Invalid base64");
-        };
-        if (client_data_len > client_data_raw.len) {
-            return fail(request, .bad_request, "clientDataJSON too large");
-        }
-        base64url.Decoder.decode(&client_data_raw, login.clientDataJSON) catch {
-            return fail(request, .bad_request, "Invalid base64");
-        };
-        const client_data_json = client_data_raw[0..client_data_len];
-
-        // Parse and verify clientDataJSON
-        const client_data = std.json.parseFromSlice(ClientData, std.heap.smp_allocator, client_data_json, .{ .ignore_unknown_fields = true }) catch {
-            return fail(request, .bad_request, "Invalid clientDataJSON");
-        };
-        defer client_data.deinit();
-
-        if (!std.mem.eql(u8, client_data.value.type, "webauthn.get")) {
-            return fail(request, .bad_request, "Wrong type");
-        }
-        if (!std.mem.eql(u8, client_data.value.origin, auth.config.origin)) {
-            return fail(request, .bad_request, "Wrong origin");
+            try body_writer.writer.print(
+                \\{{"challenge":"{s}","rpId":{f},"userVerification":"preferred"}}
+            , .{ challenge_b64, std.json.fmt(auth.config.rp_id, .{}) });
+            try body_writer.end();
         }
 
-        // Verify challenge
-        var challenge_raw: [32]u8 = undefined;
-        const chal_len = base64url.Decoder.calcSizeForSlice(client_data.value.challenge) catch {
-            return fail(request, .bad_request, "Invalid challenge base64");
-        };
-        if (chal_len != 32) {
-            return fail(request, .bad_request, "Invalid challenge length");
-        }
-        base64url.Decoder.decode(&challenge_raw, client_data.value.challenge) catch {
-            return fail(request, .bad_request, "Invalid challenge base64");
-        };
+        pub fn handleLogin(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
+            const auth = ctx.auth;
+            var read_buf: [4096]u8 = undefined;
+            var body_buf: [4096]u8 = undefined;
+            const body = try auth.readJsonPost(request, &read_buf, &body_buf) orelse return;
 
-        // Decode credential ID
-        var cred_id_raw: [max_cred_id_len]u8 = undefined;
-        const cred_id_len = base64url.Decoder.calcSizeForSlice(login.id) catch {
-            return fail(request, .bad_request, "Invalid credential ID base64");
-        };
-        if (cred_id_len > cred_id_raw.len) {
-            return fail(request, .bad_request, "Credential ID too long");
-        }
-        base64url.Decoder.decode(&cred_id_raw, login.id) catch {
-            return fail(request, .bad_request, "Invalid credential ID base64");
-        };
-
-        // Decode authenticatorData
-        var auth_data_raw: [512]u8 = undefined;
-        const auth_data_len = base64url.Decoder.calcSizeForSlice(login.authenticatorData) catch {
-            return fail(request, .bad_request, "Invalid authenticatorData base64");
-        };
-        if (auth_data_len > auth_data_raw.len) {
-            return fail(request, .bad_request, "authenticatorData too large");
-        }
-        base64url.Decoder.decode(&auth_data_raw, login.authenticatorData) catch {
-            return fail(request, .bad_request, "Invalid authenticatorData base64");
-        };
-        const auth_data = auth_data_raw[0..auth_data_len];
-
-        // Decode signature
-        var sig_raw: [256]u8 = undefined;
-        const sig_len = base64url.Decoder.calcSizeForSlice(login.signature) catch {
-            return fail(request, .bad_request, "Invalid signature base64");
-        };
-        if (sig_len > sig_raw.len) {
-            return fail(request, .bad_request, "Signature too large");
-        }
-        base64url.Decoder.decode(&sig_raw, login.signature) catch {
-            return fail(request, .bad_request, "Invalid signature base64");
-        };
-
-        // Verify rpIdHash
-        if (auth_data_len < 37) {
-            return fail(request, .bad_request, "authenticatorData too short");
-        }
-        var expected_rp_hash: [32]u8 = undefined;
-        Sha256.hash(auth.config.rp_id, &expected_rp_hash, .{});
-        if (!std.mem.eql(u8, auth_data[0..32], &expected_rp_hash)) {
-            return fail(request, .bad_request, "rpIdHash mismatch");
-        }
-
-        // Verify UP flag (bit 0) must be set for login
-        if (auth_data[32] & 0x01 != 0x01) {
-            return fail(request, .bad_request, "Missing UP flag");
-        }
-
-        // Verify signature: signed_data = authenticatorData ++ sha256(clientDataJSON)
-        var client_data_hash: [32]u8 = undefined;
-        Sha256.hash(client_data_json, &client_data_hash, .{});
-        var signed_data: [544]u8 = undefined; // 512 (max auth_data) + 32 (hash)
-        @memcpy(signed_data[0..auth_data_len], auth_data);
-        @memcpy(signed_data[auth_data_len .. auth_data_len + 32], &client_data_hash);
-
-        const sig = EcdsaP256Sha256.Signature.fromDer(sig_raw[0..sig_len]) catch {
-            return fail(request, .bad_request, "Invalid signature format");
-        };
-
-        // Copied out so the connection goes back before the signature
-        // check, and so no cursor is left open on it.
-        var sec1: [65]u8 = undefined;
-        const Found = union(enum) { missing, corrupt, id: i64 };
-        const found: Found = blk: {
-            const lease = try ctx.db.acquire(io);
-            defer ctx.db.release(io, lease);
-            const cred_row = lease.qs.select_credential.run(@src(), lease.db, .{
-                zqlite.blob(cred_id_raw[0..cred_id_len]),
-            }) orelse break :blk .missing;
-            defer cred_row.deinit();
-            const sec1_blob = cred_row.textNoDupe(.public_key);
-            if (sec1_blob.len != sec1.len) break :blk .corrupt;
-            @memcpy(&sec1, sec1_blob);
-            break :blk .{ .id = cred_row.get(.id) };
-        };
-        const cred_db_id = switch (found) {
-            .missing => return fail(request, .bad_request, "Unknown credential"),
-            .corrupt => return fail(request, .internal_server_error, "Corrupted credential"),
-            .id => |id| id,
-        };
-
-        const pub_key = EcdsaP256Sha256.PublicKey.fromSec1(&sec1) catch {
-            return fail(request, .internal_server_error, "Corrupted credential key");
-        };
-
-        sig.verify(signed_data[0 .. auth_data_len + 32], pub_key) catch {
-            return fail(request, .bad_request, "Signature verification failed");
-        };
-
-        // Consumed only after the signature verifies, so a failed attempt
-        // doesn't burn a valid challenge.
-        if (!auth.consumeChallengeLocked(challenge_raw, io)) {
-            return fail(request, .bad_request, "Unknown challenge");
-        }
-
-        var token: [16]u8 = undefined;
-        io.randomSecure(&token) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
-        };
-
-        const session_ok = blk: {
-            const lease = try ctx.db.acquire(io);
-            defer ctx.db.release(io, lease);
-            lease.qs.insert_session.run(@src(), lease.db, .{
-                zqlite.blob(&token),
-                cred_db_id,
-            }) catch {
-                log.err("insert session failed: {s}", .{lease.db.conn.lastError()});
-                break :blk false;
+            const parsed = std.json.parseFromSlice(LoginRequest, std.heap.smp_allocator, body, .{ .ignore_unknown_fields = true }) catch {
+                return fail(request, .bad_request, "Invalid JSON");
             };
-            break :blk true;
-        };
-        if (!session_ok) {
-            return fail(request, .internal_server_error, "Internal Server Error");
-        }
+            defer parsed.deinit();
+            const login = parsed.value;
 
-        const token_hex = std.fmt.bytesToHex(token, .lower);
-        var cookie_buf: [cookie_buf_len]u8 = undefined;
-        const cookie = auth.sessionCookie(&cookie_buf, &token_hex, session_max_age);
+            // Decode clientDataJSON
+            var client_data_raw: [1024]u8 = undefined;
+            const client_data_len = base64url.Decoder.calcSizeForSlice(login.clientDataJSON) catch {
+                return fail(request, .bad_request, "Invalid base64");
+            };
+            if (client_data_len > client_data_raw.len) {
+                return fail(request, .bad_request, "clientDataJSON too large");
+            }
+            base64url.Decoder.decode(&client_data_raw, login.clientDataJSON) catch {
+                return fail(request, .bad_request, "Invalid base64");
+            };
+            const client_data_json = client_data_raw[0..client_data_len];
 
-        log.info("Login successful, session created", .{});
+            // Parse and verify clientDataJSON
+            const client_data = std.json.parseFromSlice(ClientData, std.heap.smp_allocator, client_data_json, .{ .ignore_unknown_fields = true }) catch {
+                return fail(request, .bad_request, "Invalid clientDataJSON");
+            };
+            defer client_data.deinit();
 
-        try request.respond("{\"ok\":true}", .{
-            .extra_headers = &.{
-                .{ .name = "content-type", .value = "application/json" },
-                .{ .name = "set-cookie", .value = cookie },
-            },
-        });
-    }
+            if (!std.mem.eql(u8, client_data.value.type, "webauthn.get")) {
+                return fail(request, .bad_request, "Wrong type");
+            }
+            if (!std.mem.eql(u8, client_data.value.origin, auth.config.origin)) {
+                return fail(request, .bad_request, "Wrong origin");
+            }
 
-    pub fn handleLogout(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
-        if (!try server.checkExpect(request)) return;
-        if (!ctx.auth.sameOrigin(request)) return fail(request, .forbidden, "Cross-origin request");
+            // Verify challenge
+            var challenge_raw: [32]u8 = undefined;
+            const chal_len = base64url.Decoder.calcSizeForSlice(client_data.value.challenge) catch {
+                return fail(request, .bad_request, "Invalid challenge base64");
+            };
+            if (chal_len != 32) {
+                return fail(request, .bad_request, "Invalid challenge length");
+            }
+            base64url.Decoder.decode(&challenge_raw, client_data.value.challenge) catch {
+                return fail(request, .bad_request, "Invalid challenge base64");
+            };
 
-        const token = parseSessionToken(request);
-        if (token) |t| {
-            const deleted = blk: {
-                const lease = try ctx.db.acquire(io);
-                defer ctx.db.release(io, lease);
-                lease.qs.delete_session.run(@src(), lease.db, .{
-                    zqlite.blob(&t),
+            // Decode credential ID
+            var cred_id_raw: [max_cred_id_len]u8 = undefined;
+            const cred_id_len = base64url.Decoder.calcSizeForSlice(login.id) catch {
+                return fail(request, .bad_request, "Invalid credential ID base64");
+            };
+            if (cred_id_len > cred_id_raw.len) {
+                return fail(request, .bad_request, "Credential ID too long");
+            }
+            base64url.Decoder.decode(&cred_id_raw, login.id) catch {
+                return fail(request, .bad_request, "Invalid credential ID base64");
+            };
+
+            // Decode authenticatorData
+            var auth_data_raw: [512]u8 = undefined;
+            const auth_data_len = base64url.Decoder.calcSizeForSlice(login.authenticatorData) catch {
+                return fail(request, .bad_request, "Invalid authenticatorData base64");
+            };
+            if (auth_data_len > auth_data_raw.len) {
+                return fail(request, .bad_request, "authenticatorData too large");
+            }
+            base64url.Decoder.decode(&auth_data_raw, login.authenticatorData) catch {
+                return fail(request, .bad_request, "Invalid authenticatorData base64");
+            };
+            const auth_data = auth_data_raw[0..auth_data_len];
+
+            // Decode signature
+            var sig_raw: [256]u8 = undefined;
+            const sig_len = base64url.Decoder.calcSizeForSlice(login.signature) catch {
+                return fail(request, .bad_request, "Invalid signature base64");
+            };
+            if (sig_len > sig_raw.len) {
+                return fail(request, .bad_request, "Signature too large");
+            }
+            base64url.Decoder.decode(&sig_raw, login.signature) catch {
+                return fail(request, .bad_request, "Invalid signature base64");
+            };
+
+            // Verify rpIdHash
+            if (auth_data_len < 37) {
+                return fail(request, .bad_request, "authenticatorData too short");
+            }
+            var expected_rp_hash: [32]u8 = undefined;
+            Sha256.hash(auth.config.rp_id, &expected_rp_hash, .{});
+            if (!std.mem.eql(u8, auth_data[0..32], &expected_rp_hash)) {
+                return fail(request, .bad_request, "rpIdHash mismatch");
+            }
+
+            // Verify UP flag (bit 0) must be set for login
+            if (auth_data[32] & 0x01 != 0x01) {
+                return fail(request, .bad_request, "Missing UP flag");
+            }
+
+            // Verify signature: signed_data = authenticatorData ++ sha256(clientDataJSON)
+            var client_data_hash: [32]u8 = undefined;
+            Sha256.hash(client_data_json, &client_data_hash, .{});
+            var signed_data: [544]u8 = undefined; // 512 (max auth_data) + 32 (hash)
+            @memcpy(signed_data[0..auth_data_len], auth_data);
+            @memcpy(signed_data[auth_data_len .. auth_data_len + 32], &client_data_hash);
+
+            const sig = EcdsaP256Sha256.Signature.fromDer(sig_raw[0..sig_len]) catch {
+                return fail(request, .bad_request, "Invalid signature format");
+            };
+
+            // Copied out so the connection goes back before the signature
+            // check, and so no cursor is left open on it.
+            var sec1: [65]u8 = undefined;
+            const Found = union(enum) { missing, corrupt, id: i64 };
+            const found: Found = blk: {
+                const slot = try ctx.pool.acquire(io);
+                defer ctx.pool.release(io, slot);
+                const cred_row = queries(slot).select_credential.run(@src(), slot.db, .{
+                    zqlite.blob(cred_id_raw[0..cred_id_len]),
+                }) orelse break :blk .missing;
+                defer cred_row.deinit();
+                const sec1_blob = cred_row.textNoDupe(.public_key);
+                if (sec1_blob.len != sec1.len) break :blk .corrupt;
+                @memcpy(&sec1, sec1_blob);
+                break :blk .{ .id = cred_row.get(.id) };
+            };
+            const cred_db_id = switch (found) {
+                .missing => return fail(request, .bad_request, "Unknown credential"),
+                .corrupt => return fail(request, .internal_server_error, "Corrupted credential"),
+                .id => |id| id,
+            };
+
+            const pub_key = EcdsaP256Sha256.PublicKey.fromSec1(&sec1) catch {
+                return fail(request, .internal_server_error, "Corrupted credential key");
+            };
+
+            sig.verify(signed_data[0 .. auth_data_len + 32], pub_key) catch {
+                return fail(request, .bad_request, "Signature verification failed");
+            };
+
+            // Consumed only after the signature verifies, so a failed attempt
+            // doesn't burn a valid challenge.
+            if (!auth.consumeChallengeLocked(challenge_raw, io)) {
+                return fail(request, .bad_request, "Unknown challenge");
+            }
+
+            var token: [16]u8 = undefined;
+            io.randomSecure(&token) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
+            };
+
+            const session_ok = blk: {
+                const slot = try ctx.pool.acquire(io);
+                defer ctx.pool.release(io, slot);
+                queries(slot).insert_session.run(@src(), slot.db, .{
+                    zqlite.blob(&token),
+                    cred_db_id,
                 }) catch {
-                    log.err("delete session failed: {s}", .{lease.db.conn.lastError()});
+                    log.err("insert session failed: {s}", .{slot.db.conn.lastError()});
                     break :blk false;
                 };
                 break :blk true;
             };
-            if (!deleted) return fail(request, .internal_server_error, "Internal Server Error");
+            if (!session_ok) {
+                return fail(request, .internal_server_error, "Internal Server Error");
+            }
+
+            const token_hex = std.fmt.bytesToHex(token, .lower);
+            var cookie_buf: [cookie_buf_len]u8 = undefined;
+            const cookie = auth.sessionCookie(&cookie_buf, &token_hex, session_max_age);
+
+            log.info("Login successful, session created", .{});
+
+            try request.respond("{\"ok\":true}", .{
+                .extra_headers = &.{
+                    .{ .name = "content-type", .value = "application/json" },
+                    .{ .name = "set-cookie", .value = cookie },
+                },
+            });
         }
 
-        // The clear repeats every attribute, Domain in particular, or a
-        // domain-scoped session cookie survives logout.
-        var cookie_buf: [cookie_buf_len]u8 = undefined;
-        const cookie = ctx.auth.sessionCookie(&cookie_buf, "", 0);
-        // Logout never reads its body.
-        try request.respond("", .{
-            .status = .see_other,
-            .keep_alive = server.keepAliveOverUnreadBody(request),
-            .extra_headers = &.{
-                .{ .name = "location", .value = "/" },
-                .{ .name = "set-cookie", .value = cookie },
-            },
-        });
-    }
+        pub fn handleLogout(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
+            if (!try server.checkExpect(request)) return;
+            if (!ctx.auth.sameOrigin(request)) return fail(request, .forbidden, "Cross-origin request");
 
-    pub fn getSession(ctx: Ctx, request: *std.http.Server.Request, io: Io) Io.Cancelable!?i64 {
-        if (ctx.auth.config.debug_bypass) return 1;
+            const token = parseSessionToken(request);
+            if (token) |t| {
+                const deleted = blk: {
+                    const slot = try ctx.pool.acquire(io);
+                    defer ctx.pool.release(io, slot);
+                    queries(slot).delete_session.run(@src(), slot.db, .{
+                        zqlite.blob(&t),
+                    }) catch {
+                        log.err("delete session failed: {s}", .{slot.db.conn.lastError()});
+                        break :blk false;
+                    };
+                    break :blk true;
+                };
+                if (!deleted) return fail(request, .internal_server_error, "Internal Server Error");
+            }
 
-        const token = parseSessionToken(request) orelse return null;
-
-        const lease = try ctx.db.acquire(io);
-        defer ctx.db.release(io, lease);
-        const row = lease.qs.select_session.run(@src(), lease.db, .{
-            zqlite.blob(&token),
-        });
-        if (row) |r| {
-            defer r.deinit();
-            return r.get(.credential);
+            // The clear repeats every attribute, Domain in particular, or a
+            // domain-scoped session cookie survives logout.
+            var cookie_buf: [cookie_buf_len]u8 = undefined;
+            const cookie = ctx.auth.sessionCookie(&cookie_buf, "", 0);
+            // Logout never reads its body.
+            try request.respond("", .{
+                .status = .see_other,
+                .keep_alive = server.keepAliveOverUnreadBody(request),
+                .extra_headers = &.{
+                    .{ .name = "location", .value = "/" },
+                    .{ .name = "set-cookie", .value = cookie },
+                },
+            });
         }
-        return null;
-    }
-};
+
+        pub fn getSession(ctx: Self, request: *std.http.Server.Request, io: Io) Io.Cancelable!?i64 {
+            if (ctx.auth.config.debug_bypass) return 1;
+
+            const token = parseSessionToken(request) orelse return null;
+
+            const slot = try ctx.pool.acquire(io);
+            defer ctx.pool.release(io, slot);
+            const row = queries(slot).select_session.run(@src(), slot.db, .{
+                zqlite.blob(&token),
+            });
+            if (row) |r| {
+                defer r.deinit();
+                return r.get(.credential);
+            }
+            return null;
+        }
+    };
+}
 
 /// Error responses close the connection. The request body may be unread, and
 /// draining an arbitrarily large one just to reuse the connection isn't worth it.

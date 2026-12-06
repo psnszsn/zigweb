@@ -47,11 +47,11 @@ grep -n -A4 'switch (inserted)' src/auth.zig
 ```
 
 ```output
-245:        switch (inserted) {
-246-            .ok => {},
-247-            .duplicate => return fail(request, .conflict, "Credential already registered"),
-248-            .failed => return fail(request, .internal_server_error, "Internal Server Error"),
-249-        }
+253:            switch (inserted) {
+254-                .ok => {},
+255-                .duplicate => return fail(request, .conflict, "Credential already registered"),
+256-                .failed => return fail(request, .internal_server_error, "Internal Server Error"),
+257-            }
 ```
 
 ## 2. Login
@@ -77,21 +77,21 @@ grep -n -A14 'Consumed only after the signature verifies' src/auth.zig
 ```
 
 ```output
-427:        // Consumed only after the signature verifies, so a failed attempt
-428-        // doesn't burn a valid challenge.
-429-        if (!auth.consumeChallengeLocked(challenge_raw, io)) {
-430-            return fail(request, .bad_request, "Unknown challenge");
-431-        }
-432-
-433-        var token: [16]u8 = undefined;
-434-        io.randomSecure(&token) catch |err| switch (err) {
-435-            error.Canceled => return error.Canceled,
-436-            error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
-437-        };
-438-
-439-        const session_ok = blk: {
-440-            const lease = try ctx.db.acquire(io);
-441-            defer ctx.db.release(io, lease);
+435:            // Consumed only after the signature verifies, so a failed attempt
+436-            // doesn't burn a valid challenge.
+437-            if (!auth.consumeChallengeLocked(challenge_raw, io)) {
+438-                return fail(request, .bad_request, "Unknown challenge");
+439-            }
+440-
+441-            var token: [16]u8 = undefined;
+442-            io.randomSecure(&token) catch |err| switch (err) {
+443-                error.Canceled => return error.Canceled,
+444-                error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
+445-            };
+446-
+447-            const session_ok = blk: {
+448-                const slot = try ctx.pool.acquire(io);
+449-                defer ctx.pool.release(io, slot);
 ```
 
 The session cookie is `HttpOnly; SameSite=Lax; Path=/`, plus `Secure` unless `secure_cookie = false`. With `cookie_domain` set it also carries `Domain=`, which shares the token with every matching subdomain. Combined with open registration, a subdomain gate that only checks for a session admits anyone who registers. Sessions do not yet expire on the server; they last until logout.

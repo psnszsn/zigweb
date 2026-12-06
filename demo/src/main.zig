@@ -140,7 +140,7 @@ fn serveRequest(request: *std.http.Server.Request, io: Io, web_dir: Io.Dir, app:
 }
 
 fn route(request: *std.http.Server.Request, io: Io, t: Target, app: *const App) !void {
-    const auth_ctx: zigweb.Auth.Ctx = .{ .auth = app.auth, .db = app.pool.lender(.auth) };
+    const auth_ctx: zigweb.Auth.Ctx(Pool, .auth) = .{ .auth = app.auth, .pool = app.pool };
 
     // ── Public routes ────────────────────────────────────────────────
     switch (request.head.method) {
