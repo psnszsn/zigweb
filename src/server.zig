@@ -171,8 +171,9 @@ pub const Connection = struct {
     /// earlier ones.
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const c: *Connection = @alignCast(@fieldParentPtr("writer", w));
-        // Leaves the buffer as it was on error, like std's net.Stream.Writer:
-        // the connection is unusable then, and rebase may preserve its tail.
+        // On error the buffer is left as it was, so rebase keeps the tail it
+        // preserves. Chunks already sent stay buffered too: after a failure
+        // the caller closes the stream rather than retrying.
         var sent: usize = 0;
         while (sent < w.end) sent += try c.send(w.buffer[sent..w.end][0..@min(w.end - sent, max_write)], 1);
         w.end = 0;
@@ -642,6 +643,8 @@ fn testWriteMixed(conn: *Connection, big: []const u8) Io.Writer.Error!void {
     var splat = [_][]const u8{ "", "ab", "xyz" };
     var no_splat = [_][]const u8{ "q", "never" };
     try w.writeAll("head");
+    // Byte by byte, so the writer's own buffer fills up before it drains.
+    for (0..20_000) |i| try w.writeByte(@truncate(i *% 7));
     try w.writeAll(big); // Alone, a slice is the splat pattern: longer than `max_write`.
     try w.writeVecAll(&vec);
     try w.splatByteAll('z', 50_000);
@@ -661,6 +664,7 @@ test "Connection writes the exact bytes through its capped drain" {
     var expected: std.ArrayList(u8) = .empty;
     defer expected.deinit(gpa);
     try expected.appendSlice(gpa, "head");
+    for (0..20_000) |i| try expected.append(gpa, @truncate(i *% 7));
     try expected.appendSlice(gpa, big);
     try expected.appendSlice(gpa, big);
     try expected.appendSlice(gpa, "tail");
@@ -721,4 +725,29 @@ test "Connection keeps order through std.http's vectored body writes" {
     const got = try client_reader.interface.allocRemaining(gpa, .unlimited);
     defer gpa.free(got);
     try std.testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nABCDEFGHIJ"));
+}
+
+test "Connection streams nothing, without reading, when there's no room" {
+    const io = std.testing.io;
+    const s = try testStreams(io);
+    defer s.client.close(io);
+    defer s.server.close(io);
+
+    var recv_buf: [4]u8 = undefined;
+    var conn: Connection = undefined;
+    conn.init(io, s.server, .{}, &recv_buf, &.{});
+    conn.read_deadline = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(10), .clock = .awake }) };
+
+    var client_writer = s.client.writer(io, &.{});
+    try client_writer.interface.writeAll("abcdefgh");
+    try conn.reader.fill(recv_buf.len);
+
+    // A zero limit with the reader's buffer full leaves nowhere to read into.
+    var out_buf: [16]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    try std.testing.expectEqual(0, try conn.reader.vtable.stream(&conn.reader, &out, .limited(0)));
+
+    var got: [8]u8 = undefined;
+    try conn.reader.readSliceAll(&got);
+    try std.testing.expectEqualStrings("abcdefgh", &got);
 }
