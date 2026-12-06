@@ -149,6 +149,8 @@ pub const Connection = struct {
         // An empty `data[0]` means: read into the reader's own buffer.
         const dest = if (data[0].len == 0) data[0..1] else data[0..@min(data.len, iovecs.len - 1)];
         const dest_n, const data_size = try r.writableVector(&iovecs, dest);
+        // No room anywhere, e.g. a zero limit with a full buffer.
+        if (dest_n == 0 or iovecs[0].len == 0) return 0;
         const result = c.operate(.{ .net_read = .{
             .socket_handle = c.stream.socket.handle,
             .data = iovecs[0..dest_n],
@@ -169,7 +171,11 @@ pub const Connection = struct {
     /// earlier ones.
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const c: *Connection = @alignCast(@fieldParentPtr("writer", w));
-        while (w.end != 0) _ = w.consume(try c.send(w.buffer[0..@min(w.end, max_write)], 1));
+        // Leaves the buffer as it was on error, like std's net.Stream.Writer:
+        // the connection is unusable then, and rebase may preserve its tail.
+        var sent: usize = 0;
+        while (sent < w.end) sent += try c.send(w.buffer[sent..w.end][0..@min(w.end - sent, max_write)], 1);
+        w.end = 0;
         var total: usize = 0;
         for (data[0 .. data.len - 1]) |bytes| {
             try c.sendAll(bytes);
@@ -576,6 +582,24 @@ test "Connection fails a read past its deadline even with data waiting" {
     try std.testing.expectEqual(@as(?Connection.Error, error.Timeout), conn.err);
 }
 
+test "Connection fails a write past its deadline even with room to send" {
+    const io = std.testing.io;
+    const s = try testStreams(io);
+    defer s.client.close(io);
+    defer s.server.close(io);
+
+    var recv_buf: [1024]u8 = undefined;
+    var conn: Connection = undefined;
+    conn.init(io, s.server, .{ .response = .zero }, &recv_buf, &.{});
+
+    var client_writer = s.client.writer(io, &.{});
+    try client_writer.interface.writeAll("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    _ = try conn.receiveHead();
+
+    try std.testing.expectError(error.WriteFailed, conn.writer.writeAll("x"));
+    try std.testing.expectEqual(@as(?Connection.Error, error.Timeout), conn.err);
+}
+
 test "Connection gives each keep-alive request a fresh head deadline" {
     const io = std.testing.io;
     const s = try testStreams(io);
@@ -618,6 +642,7 @@ fn testWriteMixed(conn: *Connection, big: []const u8) Io.Writer.Error!void {
     var splat = [_][]const u8{ "", "ab", "xyz" };
     var no_splat = [_][]const u8{ "q", "never" };
     try w.writeAll("head");
+    try w.writeAll(big); // Alone, a slice is the splat pattern: longer than `max_write`.
     try w.writeVecAll(&vec);
     try w.splatByteAll('z', 50_000);
     try w.writeSplatAll(&splat, 7000);
@@ -636,6 +661,7 @@ test "Connection writes the exact bytes through its capped drain" {
     var expected: std.ArrayList(u8) = .empty;
     defer expected.deinit(gpa);
     try expected.appendSlice(gpa, "head");
+    try expected.appendSlice(gpa, big);
     try expected.appendSlice(gpa, big);
     try expected.appendSlice(gpa, "tail");
     try expected.appendNTimes(gpa, 'z', 50_000);
