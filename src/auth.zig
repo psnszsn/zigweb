@@ -55,9 +55,9 @@ pub const Config = struct {
 pub const InitError = error{ InvalidCookieDomain, InvalidSessionLifetime } || Io.RandomSecureError;
 
 config: Config,
-/// Keys the challenge MACs. Random per process, so a restart fails the
-/// ceremonies in flight, and every process serving one origin needs to see
-/// both halves of a ceremony.
+/// Keys the challenge MACs. Random per `init`, so a restart fails the
+/// ceremonies in flight, and both requests of a ceremony must reach the same
+/// `Auth`.
 challenge_key: [HmacSha256.key_length]u8,
 
 pub const Queries = struct {
@@ -102,8 +102,9 @@ pub fn init(auth: *Auth, cfg: Config, io: Io) InitError!void {
     const idle = @divTrunc(cfg.session_idle_timeout.nanoseconds, std.time.ns_per_s);
     const age = @divTrunc(cfg.session_max_age.nanoseconds, std.time.ns_per_s);
     if (idle <= last_seen_interval_s or idle > age or age > std.math.maxInt(u32)) return error.InvalidSessionLifetime;
-    auth.* = .{ .config = cfg, .challenge_key = undefined };
-    try io.randomSecure(&auth.challenge_key);
+    var key: [HmacSha256.key_length]u8 = undefined;
+    try io.randomSecure(&key);
+    auth.* = .{ .config = cfg, .challenge_key = key };
 }
 
 /// Per-request context: the `Auth` instance and the app's database pool.
@@ -138,6 +139,8 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
                     .keep_alive = server.keepAliveOverUnreadBody(request),
                     .extra_headers = &.{
                         .{ .name = "content-type", .value = "application/json" },
+                        // Each response is a fresh challenge and its cookie.
+                        .{ .name = "cache-control", .value = "no-store" },
                         .{ .name = "set-cookie", .value = issued.cookie },
                     },
                 },
@@ -151,6 +154,7 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
 
         pub fn handleRegister(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
             const auth = ctx.auth;
+            if (!try server.checkExpect(request)) return;
             if (!auth.config.allow_registration) return fail(request, .forbidden, "Registration closed");
             // Read before the body, which invalidates header strings.
             const challenge_state = readChallengeState(request, .create);
@@ -310,6 +314,8 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
                     .keep_alive = server.keepAliveOverUnreadBody(request),
                     .extra_headers = &.{
                         .{ .name = "content-type", .value = "application/json" },
+                        // Each response is a fresh challenge and its cookie.
+                        .{ .name = "cache-control", .value = "no-store" },
                         .{ .name = "set-cookie", .value = issued.cookie },
                     },
                 },
@@ -618,8 +624,9 @@ fn fail(request: *std.http.Server.Request, status: std.http.Status, msg: []const
     try server.respondAndClose(request, status, msg);
 }
 
-/// The two ceremonies, each with its own challenge cookie so one doesn't
-/// cancel the other.
+/// The two ceremonies, each with its own challenge cookie so a login doesn't
+/// cancel a registration. Two of the same kind in one browser do: the second
+/// challenge's cookie replaces the first.
 const Ceremony = enum {
     create,
     get,
@@ -818,6 +825,8 @@ const ClientData = struct {
 };
 
 /// The value of cookie `name`, from the first `Cookie` header that has it.
+/// Of several cookies with that name, the first wins, as browsers list the
+/// most specific path first.
 fn findCookie(request: *std.http.Server.Request, name: []const u8) ?[]const u8 {
     var iter = request.iterateHeaders();
     while (iter.next()) |header| {
@@ -831,8 +840,8 @@ fn findCookie(request: *std.http.Server.Request, name: []const u8) ?[]const u8 {
 fn cookieValue(header_value: []const u8, name: []const u8) ?[]const u8 {
     var pairs = std.mem.splitScalar(u8, header_value, ';');
     while (pairs.next()) |pair| {
-        const p = std.mem.trimStart(u8, pair, " ");
-        if (p.len > name.len and p[name.len] == '=' and std.mem.startsWith(u8, p, name)) return p[name.len + 1 ..];
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        if (std.mem.eql(u8, std.mem.trim(u8, pair[0..eq], " \t"), name)) return std.mem.trim(u8, pair[eq + 1 ..], " \t");
     }
     return null;
 }
@@ -845,12 +854,17 @@ test "cookie lookup matches whole names only" {
     try std.testing.expectEqualStrings(token, cookieValue("other=x; session=" ++ token, "session").?);
     try std.testing.expectEqualStrings("b", cookieValue("webauthn_get=a;webauthn_create=b", "webauthn_create").?);
     try std.testing.expectEqualStrings("", cookieValue("session=", "session").?);
+    try std.testing.expectEqualStrings(token, cookieValue("session=" ++ token ++ " ; theme=dark", "session").?);
+    try std.testing.expectEqualStrings("b", cookieValue("a=1;\twebauthn_get=b", "webauthn_get").?);
+    try std.testing.expectEqualStrings("first", cookieValue("session=first; session=second", "session").?);
 }
 
-/// The `authData` of a `none` attestation object: `fmt` is "none" and
-/// `attStmt` the empty map. Attestation statements aren't verified, so any
-/// other format is refused rather than accepted unchecked. Creation options
-/// ask for `none`, which has browsers strip any statement first.
+/// The `authData` of a `none` attestation object: `fmt` is the text "none"
+/// and `attStmt` the empty map. Attestation statements aren't verified, so
+/// any other format is refused rather than accepted unchecked. Creation
+/// options ask for `none`, which has browsers replace any statement, except
+/// a `packed` self-attestation with a zero AAGUID, which they may pass
+/// through: such an authenticator can't register.
 fn parseAttestationObject(data: []const u8) error{ InvalidAttestationObject, UnsupportedAttestation }![]const u8 {
     const empty_map = 0xa0;
     var iter: []const u8 = data;
@@ -859,44 +873,72 @@ fn parseAttestationObject(data: []const u8) error{ InvalidAttestationObject, Uns
     var att_stmt = false;
     var auth_data: ?[]const u8 = null;
     for (0..n_items) |_| {
-        var key: []const u8 = undefined;
-        if (!(cbor.matchString(&iter, &key) catch return error.InvalidAttestationObject)) return error.InvalidAttestationObject;
+        const key = readText(&iter) orelse return error.InvalidAttestationObject;
         if (std.mem.eql(u8, key, "fmt")) {
             if (fmt != null) return error.InvalidAttestationObject;
-            fmt = readBytes(&iter) orelse return error.InvalidAttestationObject;
+            fmt = readText(&iter) orelse return error.InvalidAttestationObject;
         } else if (std.mem.eql(u8, key, "attStmt")) {
-            if (att_stmt) return error.InvalidAttestationObject;
-            if (iter.len == 0 or iter[0] != empty_map) return error.UnsupportedAttestation;
+            if (att_stmt or iter.len == 0) return error.InvalidAttestationObject;
+            if (iter[0] != empty_map) return error.UnsupportedAttestation;
             iter = iter[1..];
             att_stmt = true;
         } else if (std.mem.eql(u8, key, "authData")) {
             if (auth_data != null) return error.InvalidAttestationObject;
-            auth_data = readBytes(&iter) orelse return error.InvalidAttestationObject;
+            var val: []const u8 = undefined;
+            if (!(cbor.matchBytes(&iter, &val) catch return error.InvalidAttestationObject)) return error.InvalidAttestationObject;
+            auth_data = val;
         } else {
             cbor.skipValue(&iter) catch return error.InvalidAttestationObject;
         }
     }
-    if (!att_stmt) return error.InvalidAttestationObject;
+    if (iter.len != 0 or !att_stmt) return error.InvalidAttestationObject;
     const format = fmt orelse return error.InvalidAttestationObject;
     if (!std.mem.eql(u8, format, "none")) return error.UnsupportedAttestation;
     return auth_data orelse error.InvalidAttestationObject;
 }
 
+/// A CBOR text string; `cbor.matchString` also takes byte strings.
+fn readText(iter: *[]const u8) ?[]const u8 {
+    const text_string = 3;
+    if (iter.len == 0 or iter.*[0] >> 5 != text_string) return null;
+    return readBytes(iter);
+}
+
 test "attestation must be none with an empty statement" {
+    const expectError = std.testing.expectError;
     // {"fmt": "none", "attStmt": {}, "authData": h'0102'}
     const none = "\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x42\x01\x02";
     try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, try parseAttestationObject(none));
+    // An unknown key is skipped, whatever it holds.
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, try parseAttestationObject("\xa4\x61x\x82\x81\x00\xa0" ++ none[1..]));
 
     // fmt "packed", with and without a statement.
-    try std.testing.expectError(error.UnsupportedAttestation, parseAttestationObject("\xa3\x63fmt\x66packed\x67attStmt\xa0\x68authData\x42\x01\x02"));
-    try std.testing.expectError(error.UnsupportedAttestation, parseAttestationObject("\xa3\x63fmt\x64none\x67attStmt\xa1\x63alg\x26\x68authData\x42\x01\x02"));
-    // attStmt null, which decodeMapHeader would read as an empty map.
-    try std.testing.expectError(error.UnsupportedAttestation, parseAttestationObject("\xa3\x63fmt\x64none\x67attStmt\xf6\x68authData\x42\x01\x02"));
-    // Missing attStmt, then a repeated fmt.
-    try std.testing.expectError(error.InvalidAttestationObject, parseAttestationObject("\xa2\x63fmt\x64none\x68authData\x42\x01\x02"));
-    try std.testing.expectError(error.InvalidAttestationObject, parseAttestationObject("\xa4\x63fmt\x64none\x63fmt\x64none\x67attStmt\xa0\x68authData\x42\x01\x02"));
-    // Truncated in the middle of authData.
-    try std.testing.expectError(error.InvalidAttestationObject, parseAttestationObject("\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x42\x01"));
+    try expectError(error.UnsupportedAttestation, parseAttestationObject("\xa3\x63fmt\x66packed\x67attStmt\xa0\x68authData\x42\x01\x02"));
+    try expectError(error.UnsupportedAttestation, parseAttestationObject("\xa3\x63fmt\x64none\x67attStmt\xa1\x63alg\x26\x68authData\x42\x01\x02"));
+    // A statement before fmt, and attStmt null, which decodeMapHeader would
+    // read as an empty map.
+    try expectError(error.UnsupportedAttestation, parseAttestationObject("\xa3\x67attStmt\xa1\x63alg\x26\x63fmt\x64none\x68authData\x42\x01\x02"));
+    try expectError(error.UnsupportedAttestation, parseAttestationObject("\xa3\x63fmt\x64none\x67attStmt\xf6\x68authData\x42\x01\x02"));
+
+    const invalid = [_][]const u8{
+        // Missing attStmt, then missing authData.
+        "\xa2\x63fmt\x64none\x68authData\x42\x01\x02",
+        "\xa2\x63fmt\x64none\x67attStmt\xa0",
+        // Each key repeated.
+        "\xa4\x63fmt\x64none\x63fmt\x64none\x67attStmt\xa0\x68authData\x42\x01\x02",
+        "\xa4\x63fmt\x64none\x67attStmt\xa0\x67attStmt\xa0\x68authData\x42\x01\x02",
+        "\xa4\x63fmt\x64none\x67attStmt\xa0\x68authData\x42\x01\x02\x68authData\x42\x01\x02",
+        // fmt as bytes, a byte-string key, authData as text, an integer key.
+        "\xa3\x63fmt\x44none\x67attStmt\xa0\x68authData\x42\x01\x02",
+        "\xa3\x43fmt\x64none\x67attStmt\xa0\x68authData\x42\x01\x02",
+        "\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x62\x01\x02",
+        "\xa4\x01\x00\x63fmt\x64none\x67attStmt\xa0\x68authData\x42\x01\x02",
+        // Trailing data, a map ending at attStmt's value, and truncated authData.
+        none ++ "\xf6",
+        "\xa3\x63fmt\x64none\x68authData\x42\x01\x02\x67attStmt",
+        "\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x42\x01",
+    };
+    for (invalid) |bytes| try expectError(error.InvalidAttestationObject, parseAttestationObject(bytes));
 }
 
 const CoseKey = enum(i64) {
@@ -1242,4 +1284,39 @@ test "challenge cookie fits its buffer and clears with the same attributes" {
         "webauthn_get=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure",
         auth.challengeCookie(&buf, .get, "", 0),
     );
+}
+
+test "closed registration answers 403 on both endpoints, after the Expect check" {
+    // Neither handler reaches the database when registration is closed.
+    const NoPool = struct {
+        const Slot = struct { qs: struct { auth: Queries }, db: Database };
+        fn acquire(_: *@This(), _: Io) Io.Cancelable!*Slot {
+            unreachable;
+        }
+        fn release(_: *@This(), _: Io, _: *Slot) void {
+            unreachable;
+        }
+    };
+    var auth: Auth = undefined;
+    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x", .allow_registration = false }, std.testing.io);
+    var pool: NoPool = .{};
+    const ctx: Ctx(NoPool, .auth) = .{ .auth = &auth, .pool = &pool };
+
+    const get = "GET /auth/register-challenge HTTP/1.1\r\nHost: x\r\n";
+    const post = "POST /auth/register HTTP/1.1\r\nHost: x\r\nOrigin: https://x\r\nContent-Type: application/json\r\nContent-Length: 2\r\n";
+    try expectStatus(ctx, @TypeOf(ctx).handleRegisterChallenge, get ++ "\r\n", "403");
+    try expectStatus(ctx, @TypeOf(ctx).handleRegister, post ++ "\r\n{}", "403");
+    try expectStatus(ctx, @TypeOf(ctx).handleRegisterChallenge, get ++ "Expect: nope\r\n\r\n", "417");
+    try expectStatus(ctx, @TypeOf(ctx).handleRegister, post ++ "Expect: nope\r\n\r\n{}", "417");
+}
+
+/// Runs `handler` on the raw request `raw` and checks the response status.
+fn expectStatus(ctx: anytype, comptime handler: anytype, raw: []const u8, comptime status: []const u8) !void {
+    var in: Io.Reader = .fixed(raw);
+    var out_buf: [1024]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var http_server = std.http.Server.init(&in, &out);
+    var request = try http_server.receiveHead();
+    try handler(ctx, &request, std.testing.io);
+    try std.testing.expectStringStartsWith(out.buffered(), "HTTP/1.1 " ++ status ++ " ");
 }

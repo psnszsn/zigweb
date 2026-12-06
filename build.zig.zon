@@ -7,8 +7,8 @@
             .hash = "zqlite-0.0.1-RWLaYz49nABcCXlOV690EXRLoexKyFDB9lCr5rsYfMQf",
         },
         .cbor = .{
-            .url = "git+https://github.com/psnszsn/cbor#9e2fc67dba3ddbbad6f1556877598f04a722501b",
-            .hash = "cbor-1.3.0-RcQE_DyLAQCZU2H3mzLB9iYRIIcxmxr7WQkcw84X9Wc1",
+            .url = "git+https://github.com/psnszsn/cbor#3e394c4a4529a66e188835192569a40f64bf51e1",
+            .hash = "cbor-1.3.0-RcQE_D6PAQDaX_-lw3-34vYOy4bbZEor9vDkoUwmCC2P",
         },
         .zeit = .{
             .url = "git+https://github.com/rockorager/zeit#905396257dcf0b1bfa3c0e8265657a0e748105ad",
