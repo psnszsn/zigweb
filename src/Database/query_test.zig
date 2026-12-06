@@ -321,6 +321,9 @@ test "pool hands each holder its own migrated connection and statements" {
     const b = try pool.acquire(t.io);
     try t.expect(a != b);
     try t.expect(a.db.conn.conn != b.db.conn.conn);
+    for ([_]*Pool.Slot{ a, b }) |slot| {
+        try t.expect(zqlite.c.sqlite3_db_handle(slot.qs.items.insert.stmt) == slot.db.conn.conn);
+    }
 
     // Separate connections to one database: a commit on one is seen by the other.
     try a.qs.items.insert.run(@src(), a.db, .{1});
@@ -336,5 +339,16 @@ test "pool hands each holder its own migrated connection and statements" {
     // Released slots come back with their own statements.
     const c = try pool.acquire(t.io);
     defer pool.release(t.io, c);
-    try t.expect(c == a or c == b);
+    try t.expect(zqlite.c.sqlite3_db_handle(c.qs.items.insert.stmt) == c.db.conn.conn);
+    try t.expect(zqlite.c.sqlite3_db_handle(c.qs.items.count.stmt) == c.db.conn.conn);
+}
+
+test "pool rejects configurations that can't share one database" {
+    const Pool = Database.Pool(PoolTables, struct { items: PoolQueries });
+    try t.expectError(error.InvalidPoolSize, Pool.init(.{ .size = 0, .path = "unused.db", .gpa = t.allocator }));
+    try t.expectError(error.PrivateDatabase, Pool.init(.{ .size = 2, .path = ":memory:", .gpa = t.allocator }));
+    try t.expectError(error.PrivateDatabase, Pool.init(.{ .size = 2, .path = "", .gpa = t.allocator }));
+
+    const single = try Pool.init(.{ .size = 1, .path = ":memory:", .gpa = t.allocator });
+    single.deinit();
 }
