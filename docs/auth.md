@@ -46,17 +46,17 @@ Signed out, `user.id` is a fresh random 64-byte handle; signed in, it is the han
 `/auth/register` checks the client data (type, origin, challenge) and the authenticator data (RP ID hash, UP and AT flags, a credential ID of 1 to 1023 bytes), then extracts the ES256 COSE key. Attestation statements are not verified, so the options ask for `"attestation": "none"` and the server accepts only that: `fmt` must be `"none"` and `attStmt` the empty map. Any other format is a `400` rather than a statement accepted unchecked. Browsers asked for `none` replace any other statement, except that they may pass through a `packed` self-attestation with a zero AAGUID, so an authenticator that sends one can't register. A handle with no user yet creates one, if registration is open. A handle that already names a user is accepted only from that user's session, so a captured challenge cookie can't add a passkey to someone else's account. A credential ID that is already registered is a `409`, not a server error:
 
 ```bash
-grep -n -A6 'const user = switch (stored)' src/auth.zig
+grep -n -A6 'const user = switch (stored)' src/Auth.zig
 ```
 
 ```output
-391:            const user = switch (stored) {
-392-                .user => |id| id,
-393-                .closed => return fail(request, .forbidden, "Registration closed"),
-394-                .wrong_user => return fail(request, .forbidden, "Not signed in as this user"),
-395-                .duplicate => return fail(request, .conflict, "Credential already registered"),
-396-                .failed => return fail(request, .internal_server_error, "Internal Server Error"),
-397-            };
+331:    const user = switch (stored) {
+332-        .user => |id| id,
+333-        .closed => return fail(request, .forbidden, "Registration closed"),
+334-        .wrong_user => return fail(request, .forbidden, "Not signed in as this user"),
+335-        .duplicate => return fail(request, .conflict, "Credential already registered"),
+336-        .failed => return fail(request, .internal_server_error, "Internal Server Error"),
+337-    };
 ```
 
 Upgrading from credential-keyed auth: the tables are now `auth_users`, `auth_credentials` and `auth_user_sessions`, so the migrator drops the old `credentials` and sessions tables. Everyone signs in again with a new passkey. App tables must reference `auth_users(id)`; the migrator refuses to run, and rolls back the drops, while a declared table still references a table it would drop or kept rows still point into one, whatever their `ON DELETE` action (a row of a composite key counts while any of its columns holds a value). Rename a table whose rows belonged to credentials (the demo's notes became `user_notes`) so it is dropped too, and reset any other data keyed on credential ids, since `getSession` now returns user ids that can collide with them.
@@ -80,15 +80,15 @@ curl -s http://localhost:8080/auth/login-challenge | python3 -c 'import json,sys
 Session tokens are 128 bits from the OS CSPRNG (`io.randomSecure`), and a request fails with `503` rather than falling back to weaker entropy:
 
 ```bash
-grep -n -B1 -A3 'io.randomSecure(&token)' src/auth.zig
+grep -n -B1 -A3 'io.randomSecure(&token)' src/Auth.zig
 ```
 
 ```output
-586-            var token: [16]u8 = undefined;
-587:            io.randomSecure(&token) catch |err| switch (err) {
-588-                error.Canceled => return error.Canceled,
-589-                error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
-590-            };
+524-    var token: [16]u8 = undefined;
+525:    io.randomSecure(&token) catch |err| switch (err) {
+526-        error.Canceled => return error.Canceled,
+527-        error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
+528-    };
 ```
 
 The session cookie is `HttpOnly; SameSite=Lax; Path=/`, plus `Secure` unless `secure_cookie = false`. With `cookie_domain` set it also carries `Domain=`, which shares the token with every matching subdomain. Combined with open registration, a subdomain gate that only checks for a session admits anyone who registers.
@@ -109,17 +109,17 @@ curl -sv http://localhost:8080/auth/login-challenge 2>&1 | tr -d '\r' | grep -E 
 On the POST, the challenge in the client data must be the MAC of the cookie the request carries, for the same ceremony, before the cookie's expiry. A forged, swapped, or missing cookie fails with `Unknown challenge`:
 
 ```bash
-grep -n -A6 '^fn checkChallenge' src/auth.zig
+grep -n -A6 '^fn checkChallenge' src/Auth.zig
 ```
 
 ```output
-852:fn checkChallenge(auth: *const Auth, comptime ceremony: Ceremony, state: ?ChallengeState(ceremony), challenge: [HmacSha256.mac_length]u8, now: i64) bool {
-853-    const st = state orelse return false;
-854-    const expected = auth.challengeMac(ceremony, &st);
-855-    if (!std.crypto.timing_safe.eql([HmacSha256.mac_length]u8, expected, challenge)) return false;
-856-    return now < std.mem.readInt(i64, st[16..24], .big);
-857-}
-858-
+788:fn checkChallenge(auth: *const Auth, comptime ceremony: Ceremony, state: ?ChallengeState(ceremony), challenge: [HmacSha256.mac_length]u8, now: i64) bool {
+789-    const st = state orelse return false;
+790-    const expected = auth.challengeMac(ceremony, &st);
+791-    if (!std.crypto.timing_safe.eql([HmacSha256.mac_length]u8, expected, challenge)) return false;
+792-    return now < std.mem.readInt(i64, st[16..24], .big);
+793-}
+794-
 ```
 
 Success clears the cookie, but nothing records that a challenge was used: until it expires, a captured ceremony and its cookie verify again. The key is drawn by each `init`, so a restart fails the ceremonies in flight, and both requests of a ceremony must reach the same `Auth`.
@@ -129,46 +129,47 @@ Success clears the cookie, but nothing records that a challenge was used: until 
 The database holds the SHA-256 of each session token, never the token itself, so a copy of the database can't be used to log in. A session is rejected once it has gone unused for `session_idle_timeout` (default 30 days), or once its age reaches `session_max_age` (default 365 days) however recently it was used. Both count whole seconds. The cookie's `Max-Age` is `session_max_age`. To save writes, `last_seen` moves at most once a day, so a session can expire up to a day before its idle timeout:
 
 ```bash
-grep -n -A22 '^fn findSession' src/auth.zig
+grep -n -A22 '^fn findSession' src/Auth.zig
 ```
 
 ```output
-708:fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, now: i64, touch: bool) ?i64 {
-709-    const hash = hashToken(token);
-710-    // The row is reset before the write below, so no read snapshot is open.
-711-    const user, const created, const last_seen = blk: {
-712-        const row = qs.select_session.run(@src(), db, .{zqlite.blob(&hash)}) orelse return null;
-713-        defer row.deinit();
-714-        break :blk .{ row.get(.user), row.get(.created), row.get(.last_seen) };
-715-    };
-716-    const cut = auth.cutoffs(now);
-717-    if (last_seen <= cut.idle or created <= cut.age) return null;
-718-    if (touch and now - last_seen >= last_seen_interval_s) {
-719-        // The session is valid either way; a missed write only means the
-720-        // idle timeout counts from the previous one.
-721-        qs.touch_session.run(@src(), db, .{
-722-            .now = now,
-723-            .hash = zqlite.blob(&hash),
-724-            .touch_cutoff = now - last_seen_interval_s,
-725-        }) catch {
-726-            log.err("touch session failed: {s}", .{db.conn.lastError()});
-727-        };
-728-    }
-729-    return user;
-730-}
+644:fn findSession(auth: *const Auth, conn: *database.Conn, token: [16]u8, now: i64, touch: bool) ?i64 {
+645-    const hash = hashToken(token);
+646-    // The row is reset before the write below, so no read snapshot is open.
+647-    const user, const created, const last_seen = blk: {
+648-        const row = Query.run(.select_session, conn, .{zqlite.blob(&hash)}) orelse return null;
+649-        defer row.deinit();
+650-        break :blk .{ row.get(.user), row.get(.created), row.get(.last_seen) };
+651-    };
+652-    const cut = auth.cutoffs(now);
+653-    if (last_seen <= cut.idle or created <= cut.age) return null;
+654-    if (touch and now - last_seen >= last_seen_interval_s) {
+655-        // The session is valid either way; a missed write only means the
+656-        // idle timeout counts from the previous one.
+657-        Query.run(.touch_session, conn, .{
+658-            .now = now,
+659-            .hash = zqlite.blob(&hash),
+660-            .touch_cutoff = now - last_seen_interval_s,
+661-        }) catch {
+662-            log.err("touch session failed: {s}", .{conn.lastError()});
+663-        };
+664-    }
+665-    return user;
+666-}
 ```
 
 Expired rows are deleted at login: each new session first deletes every expired one, so the table holds the live sessions plus any that expired since the last login.
 
 ```bash
-grep -n -A3 'delete_expired_sessions: Database.Query' src/auth.zig
+grep -n -A4 '\.delete_expired_sessions => ' src/queries.zig
 ```
 
 ```output
-108:    delete_expired_sessions: Database.Query(
-109-        "DELETE FROM auth_user_sessions WHERE last_seen <= :idle_cutoff OR created <= :age_cutoff",
-110-        .{ .kind = .exec, .args = struct { idle_cutoff: i64, age_cutoff: i64 } },
-111-    ),
+73:            .delete_expired_sessions => .{
+74-                .sql = "DELETE FROM auth_user_sessions WHERE last_seen <= :idle_cutoff OR created <= :age_cutoff",
+75-                .kind = .exec,
+76-                .args = struct { idle_cutoff: i64, age_cutoff: i64 },
+77-            },
 ```
 
 ## 5. Request checks

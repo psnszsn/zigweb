@@ -27,12 +27,14 @@ now: ?zeit.Instant = null,
 /// (1 = normal); the spanned-over columns are skipped for that row.
 colspan: ?*const fn (row: *zqlite.Row, column: []const u8) usize = null,
 
+/// `RowT` is the row type of the query that produced `rows`:
+/// `database.Row(Q.spec(.x))`.
 pub fn forRows(
-    comptime QueryT: type,
-    comptime renderCellFn: fn (QueryT.Row, std.meta.FieldEnum(QueryT.Cols), *Html) anyerror!void,
-    comptime rowIdFn: ?fn (buf: []u8, row: QueryT.Row) []const u8,
-    comptime valueCellFn: ?fn (QueryT.Row, std.meta.FieldEnum(QueryT.Cols), *std.Io.Writer) anyerror!void,
-    rows: anytype,
+    comptime RowT: type,
+    comptime renderCellFn: fn (RowT, std.meta.FieldEnum(RowT.Cols), *Html) anyerror!void,
+    comptime rowIdFn: ?fn (buf: []u8, row: RowT) []const u8,
+    comptime valueCellFn: ?fn (RowT, std.meta.FieldEnum(RowT.Cols), *std.Io.Writer) anyerror!void,
+    rows: *database.Rows(RowT.spec),
     opts: struct {
         base_path: []const u8,
         table_id: []const u8,
@@ -42,12 +44,12 @@ pub fn forRows(
         size: usize,
         columns: []const ColumnSpec,
         now: ?zeit.Instant = null,
-        /// Built with `colspanAdapter(QueryT, fn)`; lets a cell span columns.
+        /// Built with `colspanAdapter(RowT, fn)`; lets a cell span columns.
         colspan_fn: ?*const fn (row: *zqlite.Row, column: []const u8) usize = null,
     },
 ) Table {
-    const Iter = @typeInfo(@TypeOf(rows)).pointer.child;
-    const Field = std.meta.FieldEnum(QueryT.Cols);
+    const Iter = database.Rows(RowT.spec);
+    const Field = std.meta.FieldEnum(RowT.Cols);
     const adapter = struct {
         fn next(ctx: *anyopaque, out: *zqlite.Row) bool {
             const it: *Iter = @ptrCast(@alignCast(ctx));
@@ -56,16 +58,16 @@ pub fn forRows(
             return true;
         }
         fn cell(slot: *zqlite.Row, column: []const u8, h: *Html) anyerror!void {
-            const r: QueryT.Row = .{ .row = slot.* };
+            const r: RowT = .{ .row = slot.* };
             const field = std.meta.stringToEnum(Field, column) orelse return error.UnknownColumn;
             try renderCellFn(r, field, h);
         }
         fn rid(buf: []u8, slot: *zqlite.Row) []const u8 {
-            const r: QueryT.Row = .{ .row = slot.* };
+            const r: RowT = .{ .row = slot.* };
             return rowIdFn.?(buf, r);
         }
         fn val(slot: *zqlite.Row, column: []const u8, w: *std.Io.Writer) anyerror!void {
-            const r: QueryT.Row = .{ .row = slot.* };
+            const r: RowT = .{ .row = slot.* };
             const field = std.meta.stringToEnum(Field, column) orelse return error.UnknownColumn;
             try valueCellFn.?(r, field, w);
         }
@@ -92,13 +94,13 @@ pub fn forRows(
 /// option expects. `f` returns how many columns the cell for `field`
 /// occupies in a given row (1 = normal).
 pub fn colspanAdapter(
-    comptime QueryT: type,
-    comptime f: fn (QueryT.Row, std.meta.FieldEnum(QueryT.Cols)) usize,
+    comptime RowT: type,
+    comptime f: fn (RowT, std.meta.FieldEnum(RowT.Cols)) usize,
 ) *const fn (*zqlite.Row, []const u8) usize {
     return struct {
         fn wrap(slot: *zqlite.Row, column: []const u8) usize {
-            const r: QueryT.Row = .{ .row = slot.* };
-            const field = std.meta.stringToEnum(std.meta.FieldEnum(QueryT.Cols), column) orelse return 1;
+            const r: RowT = .{ .row = slot.* };
+            const field = std.meta.stringToEnum(std.meta.FieldEnum(RowT.Cols), column) orelse return 1;
             return f(r, field);
         }
     }.wrap;
@@ -1494,6 +1496,6 @@ const std = @import("std");
 const zqlite = @import("zqlite");
 const zeit = @import("zeit");
 const Html = @import("Html.zig");
-const Database = @import("Database.zig");
+const database = @import("database.zig");
 const query_parse = @import("query_parse.zig");
 const date_range = @import("date_range.zig");
