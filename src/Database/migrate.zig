@@ -25,6 +25,10 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
     pristine.execNoArgs("PRAGMA foreign_keys = true") catch return error.PristinePragmaFailed;
     tables.initTables(Tables, pristine) catch return error.PristineInitFailed;
 
+    // Tables missing from `Tables` are dropped below, so a declared foreign
+    // key into one would be left dangling. Refuse before changing anything.
+    try checkForeignKeyTargets(pristine);
+
     var changes_made = false;
 
     // ====================================
@@ -59,10 +63,16 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
 
     // Removed tables (in db but not in pristine). Foreign keys are off
     // meanwhile, or dropping a table that another removed table still
-    // references would fail (DROP TABLE deletes its rows first).
+    // references would fail (DROP TABLE deletes its rows first). Kept
+    // tables reference only kept ones (`checkForeignKeyTargets`).
     {
+        const foreign_keys = blk: {
+            const row = (conn.row("PRAGMA foreign_keys", .{}) catch return error.MigrateFailed) orelse return error.MigrateFailed;
+            defer row.deinit();
+            break :blk row.int(0) != 0;
+        };
         conn.execNoArgs("PRAGMA foreign_keys=OFF") catch return error.MigrateFailed;
-        defer conn.execNoArgs("PRAGMA foreign_keys=ON") catch {};
+        defer if (foreign_keys) conn.execNoArgs("PRAGMA foreign_keys=ON") catch {};
         for (db_tables.keys()) |name| {
             if (!pristine_tables.contains(name)) {
                 changes_made = true;
@@ -593,6 +603,23 @@ fn setIntersection(arena: Allocator, lhs: *const TableInfo, rhs: *const TableInf
 }
 
 // -- DDL helpers --
+
+/// Fails if a table in `db` has a foreign key into a table `db` lacks.
+fn checkForeignKeyTargets(db: zqlite.Conn) !void {
+    var rows = db.rows(
+        \\SELECT m.name, f."table" FROM sqlite_schema m, pragma_foreign_key_list(m.name) f
+        \\WHERE m.type = 'table' AND NOT EXISTS (
+        \\  SELECT 1 FROM sqlite_schema t WHERE t.type = 'table' AND t.name = f."table" COLLATE NOCASE)
+    , .{}) catch return error.MigrateFailed;
+    defer rows.deinit();
+    var dangling = false;
+    while (rows.next()) |row| {
+        log.warn("table '{s}' references undeclared table '{s}'", .{ row.text(0), row.text(1) });
+        dangling = true;
+    }
+    if (rows.err) |err| return err;
+    if (dangling) return error.DanglingForeignKey;
+}
 
 fn dropTable(conn: zqlite.Conn, name: []const u8) !void {
     var buf: [256]u8 = undefined;

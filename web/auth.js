@@ -2,9 +2,9 @@ const b64opts = { alphabet: "base64url", omitPadding: true };
 const b64encode = (buf) => new Uint8Array(buf).toBase64(b64opts);
 const b64decode = (s) => Uint8Array.fromBase64(s, b64opts);
 
-async function register(onDone) {
+async function register(onDone, add = false) {
   try {
-    const res = await fetch('/auth/register-challenge');
+    const res = await fetch(add ? '/auth/register-challenge?add' : '/auth/register-challenge');
     if (!res.ok) return alert('Registration failed: ' + await res.text());
     const opts = await res.json();
     opts.challenge = b64decode(opts.challenge);
@@ -65,7 +65,7 @@ async function login() {
 document.getElementById('btn-register')?.addEventListener('click', () =>
   register(() => document.getElementById('btn-register').remove()));
 document.getElementById('btn-add-passkey')?.addEventListener('click', () =>
-  register(() => alert('Passkey added')));
+  register(() => alert('Passkey added'), true));
 document.getElementById('btn-login')?.addEventListener('click', login);
 document.getElementById('btn-logout')?.addEventListener('click', async () => {
   await fetch('/auth/logout', { method: 'POST' });

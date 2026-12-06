@@ -3,7 +3,7 @@ const Database = @import("zigweb").Database;
 
 notes_list_filtered: Database.Query(
     \\SELECT id, content, status, category, created
-    \\FROM notes
+    \\FROM user_notes
     \\WHERE user = :user
     \\  AND (:status IS NULL OR status IN (SELECT value FROM json_each(:status)))
     \\  AND (:category IS NULL OR category = :category)
@@ -36,7 +36,7 @@ notes_list_filtered: Database.Query(
 ),
 notes_count_filtered: Database.Query(
     \\SELECT COUNT(*) AS total
-    \\FROM notes
+    \\FROM user_notes
     \\WHERE user = :user
     \\  AND (:status IS NULL OR status IN (SELECT value FROM json_each(:status)))
     \\  AND (:category IS NULL OR category = :category)
@@ -58,11 +58,11 @@ notes_count_filtered: Database.Query(
     },
 ),
 insert_note: Database.Query(
-    "INSERT INTO notes (user, content, category) VALUES (?, ?, ?)",
+    "INSERT INTO user_notes (user, content, category) VALUES (?, ?, ?)",
     .{ .kind = .exec, .args = struct { i64, []const u8, []const u8 } },
 ),
 toggle_note_status: Database.Query(
-    \\UPDATE notes
+    \\UPDATE user_notes
     \\SET status = CASE status
     \\  WHEN 'open' THEN 'done'
     \\  WHEN 'done' THEN 'archived'
