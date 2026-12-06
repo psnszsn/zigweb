@@ -36,6 +36,10 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
     // ====================================
     const pristine_tables = try getTables(arena, pristine);
     const db_tables = try getTables(arena, conn);
+    // Tables outside the inventory (such as `_litestream*`) are kept, so
+    // none may reference a table about to be dropped. Checked while the
+    // database is untouched; declared tables were checked above.
+    try checkUnmanagedReferences(conn, &db_tables, &pristine_tables);
 
     // New tables (in pristine but not in db)
     for (pristine_tables.keys(), pristine_tables.values()) |name, sql| {
@@ -627,15 +631,15 @@ fn rebuiltLater(entries: anytype, name: []const u8) bool {
     return false;
 }
 
-/// `base` plus as many "_X" as it takes to name no schema object and no
-/// foreign key target.
+/// `base` plus as many "_X" as it takes to appear in no schema object's name
+/// or SQL, so the rename can't rewrite a foreign key, view or trigger that
+/// meant another table.
 fn unusedTableName(arena: Allocator, conn: zqlite.Conn, base: []const u8) ![]const u8 {
     var name = try std.fmt.allocPrint(arena, "{s}_X", .{base});
     while (true) {
         const row = conn.row(
-            \\SELECT 1 FROM sqlite_schema WHERE name = ?1 COLLATE NOCASE
-            \\UNION ALL SELECT 1 FROM sqlite_schema m, pragma_foreign_key_list(m.name) f
-            \\WHERE m.type = 'table' AND f."table" = ?1 COLLATE NOCASE
+            \\SELECT 1 FROM sqlite_schema
+            \\WHERE name = ?1 COLLATE NOCASE OR instr(lower(sql), lower(?1)) > 0
         , .{name}) catch return error.MigrateFailed;
         const row_ = row orelse return name;
         row_.deinit();
@@ -646,6 +650,27 @@ fn unusedTableName(arena: Allocator, conn: zqlite.Conn, base: []const u8) ![]con
 fn containsIgnoreCase(names: []const []const u8, name: []const u8) bool {
     for (names) |n| if (std.ascii.eqlIgnoreCase(n, name)) return true;
     return false;
+}
+
+/// Fails if a table outside `db_tables` has a foreign key into one that
+/// `pristine_tables` lacks, which the migration would drop.
+fn checkUnmanagedReferences(conn: zqlite.Conn, db_tables: *const StringMap, pristine_tables: *const StringMap) !void {
+    var rows = conn.rows(
+        \\SELECT m.name, f."table" FROM sqlite_schema m, pragma_foreign_key_list(m.name) f
+        \\WHERE m.type = 'table'
+    , .{}) catch return error.MigrateFailed;
+    defer rows.deinit();
+    var dangling = false;
+    while (rows.next()) |row| {
+        const child = row.text(0);
+        const parent = row.text(1);
+        if (containsIgnoreCase(db_tables.keys(), child)) continue;
+        if (!containsIgnoreCase(db_tables.keys(), parent) or containsIgnoreCase(pristine_tables.keys(), parent)) continue;
+        log.warn("table '{s}' references '{s}', which would be dropped", .{ child, parent });
+        dangling = true;
+    }
+    if (rows.err) |err| return err;
+    if (dangling) return error.DanglingForeignKey;
 }
 
 /// Fails if a table in `db` has a foreign key into a table `db` lacks.
