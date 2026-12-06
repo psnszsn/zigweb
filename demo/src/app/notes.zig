@@ -310,6 +310,11 @@ fn handleExport(request: *std.http.Server.Request, app: *const App, session: i64
 }
 
 fn handleAdd(request: *std.http.Server.Request, app: *const App, session: i64) !void {
+    // Without a length or transfer coding, std reads the body until the
+    // client closes, so a client waiting for the response would wait forever.
+    if (request.head.content_length == null and request.head.transfer_encoding == .none) {
+        return zigweb.server.respondAndClose(request, .length_required, "Length Required");
+    }
     var read_buf: [4096]u8 = undefined;
     // serveRequest's checkExpect has refused everything but 100-continue.
     const reader = request.readerExpectContinue(&read_buf) catch |err| switch (err) {
