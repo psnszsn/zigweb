@@ -59,7 +59,9 @@ pub const Spec = struct {
         /// inside a transaction about to commit. Returns `error.NoRows` or
         /// `error.MultipleRows` unless it returns exactly one row; with
         /// `MultipleRows` the statement has still run, so roll back the
-        /// enclosing transaction to undo it.
+        /// enclosing transaction to undo it. Its columns are integers,
+        /// floats, bools or enums, each optionally null; not text, which
+        /// would point into the reset statement.
         returning,
     };
 };

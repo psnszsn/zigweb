@@ -488,6 +488,73 @@ test "each tag runs its own statement whatever its value" {
     }
 }
 
+/// Enough tags to need a raised comptime branch quota wherever `Conn`
+/// loops over them.
+const WideQuery = enum {
+    t0,
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7,
+    t8,
+    t9,
+    t10,
+    t11,
+    t12,
+    t13,
+    t14,
+    t15,
+    t16,
+    t17,
+    t18,
+    t19,
+    t20,
+    t21,
+    t22,
+    t23,
+    t24,
+    t25,
+    t26,
+    t27,
+    t28,
+    t29,
+    t30,
+    t31,
+    t32,
+    t33,
+    t34,
+    t35,
+    t36,
+    t37,
+    t38,
+    t39,
+
+    pub fn spec(comptime q: WideQuery) database.Spec {
+        return .{ .sql = "SELECT " ++ @tagName(q)[1..] ++ " AS n", .kind = .row, .cols = struct { n: i64 } };
+    }
+
+    pub fn run(comptime q: WideQuery, conn: *database.Conn, args: database.Args(spec(q))) database.Result(spec(q)) {
+        return conn.run(WideQuery, q, args);
+    }
+};
+
+test "an enum with many tags prepares and runs each" {
+    const pool = try database.Pool.init(PoolTables, WideQuery, .{ .size = 1, .path = ":memory:", .gpa = t.allocator });
+    defer pool.deinit();
+    const conn = try pool.acquire(t.io);
+    defer pool.release(t.io, conn);
+
+    @setEvalBranchQuota(100 * std.enums.values(WideQuery).len);
+    inline for (comptime std.enums.values(WideQuery), 0..) |q, i| {
+        const row = WideQuery.run(q, conn, .{}).?;
+        defer row.deinit();
+        try t.expectEqual(@as(i64, i), row.get(.n));
+    }
+}
+
 const MultiQuery = enum {
     two,
     pub fn spec(comptime q: MultiQuery) database.Spec {

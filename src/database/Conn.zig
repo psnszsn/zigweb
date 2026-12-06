@@ -27,7 +27,11 @@ app_query_name: []const u8,
 /// only on success.
 pub fn init(raw: zqlite.Conn, comptime Q: type, gpa: std.mem.Allocator) !Conn {
     comptime checkQueryEnum(Q);
-    const app = try gpa.alloc(*c.sqlite3_stmt, comptime std.enums.values(Q).len);
+    const lib_tags = comptime std.enums.values(Query);
+    const app_tags = comptime std.enums.values(Q);
+    // Each tag unrolls a prepare and a copy of the errdefer below.
+    @setEvalBranchQuota(1000 + 100 * (lib_tags.len + app_tags.len));
+    const app = try gpa.alloc(*c.sqlite3_stmt, app_tags.len);
     errdefer gpa.free(app);
 
     var conn: Conn = .{
@@ -40,15 +44,15 @@ pub fn init(raw: zqlite.Conn, comptime Q: type, gpa: std.mem.Allocator) !Conn {
     var lib_done: usize = 0;
     var app_done: usize = 0;
     errdefer {
-        for (std.enums.values(Query)[0..lib_done]) |q| _ = c.sqlite3_finalize(conn.lib.get(q));
+        for (lib_tags[0..lib_done]) |q| _ = c.sqlite3_finalize(conn.lib.get(q));
         for (app[0..app_done]) |stmt| _ = c.sqlite3_finalize(stmt);
     }
-    inline for (comptime std.enums.values(Query)) |q| {
+    inline for (lib_tags) |q| {
         conn.lib.set(q, try conn.prepare(Query, q));
         lib_done += 1;
     }
-    inline for (comptime std.enums.values(Q), 0..) |q, i| {
-        comptime std.debug.assert(appIndex(Q, q) == i);
+    // Declaration order, as `appIndex` counts.
+    inline for (app_tags, 0..) |q, i| {
         app[i] = try conn.prepare(Q, q);
         app_done += 1;
     }
@@ -97,6 +101,8 @@ pub fn run(conn: *Conn, comptime Q: type, comptime q: Q, args: database.Args(Q.s
             const r: database.Row(s) = .{ .row = .{ .stmt = stmt } };
             var out: s.cols = undefined;
             inline for (@typeInfo(s.cols).@"struct".field_names) |field| {
+                if (@typeInfo(@FieldType(s.cols, field)) == .pointer)
+                    @compileError(name ++ ": a .returning column can't be text: the statement is reset before it returns. Return the row's id and read the text with a .row query");
                 @field(out, field) = r.get(@field(std.meta.FieldEnum(s.cols), field));
             }
             // Step to the end even past a second row: an error SQLite
@@ -212,7 +218,12 @@ fn onlyTrivia(sql: []const u8) bool {
     var i: usize = 0;
     while (i < sql.len) {
         switch (sql[i]) {
-            ' ', '\t', '\n', '\x0c', '\r', ';' => i += 1,
+            ';' => i += 1,
+            // A vertical tab can't start a run of whitespace, only continue one.
+            ' ', '\t', '\n', '\x0c', '\r' => {
+                i += 1;
+                while (i < sql.len and std.ascii.isWhitespace(sql[i])) i += 1;
+            },
             // A UTF-8 byte order mark reads as a space.
             0xEF => {
                 if (!std.mem.startsWith(u8, sql[i..], "\xEF\xBB\xBF")) return false;
@@ -245,7 +256,9 @@ test onlyTrivia {
     try std.testing.expect(!onlyTrivia("/*"));
     try std.testing.expect(!onlyTrivia("-"));
     try std.testing.expect(onlyTrivia("; \xEF\xBB\xBF"));
+    try std.testing.expect(onlyTrivia(" \x0b"));
     try std.testing.expect(!onlyTrivia("\x0b"));
+    try std.testing.expect(!onlyTrivia(";\x0b"));
     try std.testing.expect(!onlyTrivia("\xEF\xBB"));
 }
 
@@ -266,9 +279,9 @@ fn statement(conn: *Conn, comptime Q: type, comptime q: Q) *c.sqlite3_stmt {
 /// `q`'s position among `Q`'s tags as declared, which is where `init`
 /// puts its statement. Not `EnumIndexer`: it overflows on some tag values.
 fn appIndex(comptime Q: type, comptime q: Q) usize {
-    const tags = std.enums.values(Q);
-    @setEvalBranchQuota(1000 + 2 * tags.len);
-    for (tags, 0..) |tag, i| if (tag == q) return i;
+    const declared = @typeInfo(Q).@"enum".field_values;
+    @setEvalBranchQuota(1000 + 2 * declared.len);
+    for (declared, 0..) |value, i| if (value == @backingInt(q)) return i;
     unreachable;
 }
 
