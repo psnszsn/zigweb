@@ -661,7 +661,7 @@ test "Connection writes the exact bytes through its capped drain" {
 
         var client_buf: [4096]u8 = undefined;
         var client_reader = s.client.reader(io, &client_buf);
-        const got = try client_reader.interface.allocRemaining(gpa, .unlimited);
+        const got = try client_reader.interface.allocRemaining(gpa, .limited(expected.items.len + 1));
         defer gpa.free(got);
         try writing.await(io);
         try std.testing.expectEqualSlices(u8, expected.items, got);
