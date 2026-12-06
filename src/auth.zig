@@ -91,7 +91,6 @@ pub const Ctx = struct {
 
     pub fn handleRegisterChallenge(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
         const auth = ctx.auth;
-        if (!server.validateBodyFraming(request)) return fail(request, .bad_request, "Invalid body framing");
         if (!try server.checkExpect(request)) return;
         const challenge = try auth.issueChallenge(request, io) orelse return;
 
@@ -251,7 +250,6 @@ pub const Ctx = struct {
 
     pub fn handleLoginChallenge(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
         const auth = ctx.auth;
-        if (!server.validateBodyFraming(request)) return fail(request, .bad_request, "Invalid body framing");
         if (!try server.checkExpect(request)) return;
         const challenge = try auth.issueChallenge(request, io) orelse return;
 
@@ -457,7 +455,6 @@ pub const Ctx = struct {
     }
 
     pub fn handleLogout(ctx: Ctx, request: *std.http.Server.Request, _: Io) !void {
-        if (!server.validateBodyFraming(request)) return fail(request, .bad_request, "Invalid body framing");
         if (!try server.checkExpect(request)) return;
         if (!ctx.auth.sameOrigin(request)) return fail(request, .forbidden, "Cross-origin request");
 
@@ -562,10 +559,6 @@ fn isJsonContentType(value: []const u8) bool {
 /// Returns null after responding with an error.
 fn readJsonPost(auth: *const Auth, request: *std.http.Server.Request, read_buf: []u8, body_buf: []u8) !?[]const u8 {
     // Header checks come first: reading the body invalidates header strings.
-    if (!server.validateBodyFraming(request)) {
-        try fail(request, .bad_request, "Invalid body framing");
-        return null;
-    }
     if (!try server.checkExpect(request)) return null;
     if (!auth.sameOrigin(request)) {
         try fail(request, .forbidden, "Cross-origin request");
