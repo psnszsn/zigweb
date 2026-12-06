@@ -99,11 +99,14 @@ pub fn Pool(comptime Tables: type, comptime Statements: type) type {
         }
 
         /// In Debug builds, panics if the slot is still inside a transaction
-        /// or has a cursor open: the next request would inherit it.
+        /// or has a cursor open (the next request would inherit it), or was
+        /// already released.
         pub fn release(self: *Self, io: Io, slot: *Slot) void {
             Database.debug_checks.assertIdle(slot.db.conn);
             self.mutex.lockUncancelable(io);
-            std.debug.assert(self.available < self.slots.len); // released twice
+            if (std.debug.runtime_safety) {
+                for (self.free[0..self.available]) |f| std.debug.assert(f != slot); // released twice
+            }
             self.free[self.available] = slot;
             self.available += 1;
             self.mutex.unlock(io);
