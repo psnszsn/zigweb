@@ -311,7 +311,11 @@ fn handleExport(request: *std.http.Server.Request, app: *const App, session: i64
 
 fn handleAdd(request: *std.http.Server.Request, app: *const App, session: i64) !void {
     var read_buf: [4096]u8 = undefined;
-    const reader = request.readerExpectNone(&read_buf);
+    // serveRequest's checkExpect has refused everything but 100-continue.
+    const reader = request.readerExpectContinue(&read_buf) catch |err| switch (err) {
+        error.HttpExpectationFailed => unreachable,
+        error.WriteFailed => return error.WriteFailed,
+    };
     var fields = query_parse.FormIterator.init(reader);
 
     var content_buf: [4096]u8 = undefined;

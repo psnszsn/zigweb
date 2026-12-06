@@ -91,7 +91,8 @@ pub const Ctx = struct {
 
     pub fn handleRegisterChallenge(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
         const auth = ctx.auth;
-        if (!try checkExpect(request)) return;
+        if (!server.validateBodyFraming(request)) return fail(request, .bad_request, "Invalid body framing");
+        if (!try server.checkExpect(request)) return;
         const challenge = try auth.issueChallenge(request, io) orelse return;
 
         var challenge_b64_buf: [64]u8 = undefined;
@@ -249,7 +250,8 @@ pub const Ctx = struct {
 
     pub fn handleLoginChallenge(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
         const auth = ctx.auth;
-        if (!try checkExpect(request)) return;
+        if (!server.validateBodyFraming(request)) return fail(request, .bad_request, "Invalid body framing");
+        if (!try server.checkExpect(request)) return;
         const challenge = try auth.issueChallenge(request, io) orelse return;
 
         var challenge_b64_buf: [64]u8 = undefined;
@@ -454,7 +456,7 @@ pub const Ctx = struct {
 
     pub fn handleLogout(ctx: Ctx, request: *std.http.Server.Request, _: Io) !void {
         if (!server.validateBodyFraming(request)) return fail(request, .bad_request, "Invalid body framing");
-        if (!try checkExpect(request)) return;
+        if (!try server.checkExpect(request)) return;
         if (!ctx.auth.sameOrigin(request)) return fail(request, .forbidden, "Cross-origin request");
 
         const token = parseSessionToken(request);
@@ -503,20 +505,6 @@ pub const Ctx = struct {
 /// draining an arbitrarily large one just to reuse the connection isn't worth it.
 fn fail(request: *std.http.Server.Request, status: std.http.Status, msg: []const u8) !void {
     try server.respondAndClose(request, status, msg);
-}
-
-/// Answers an unsupported `Expect` with 417 before the handler has side
-/// effects; respond() would otherwise drop the connection without a response.
-/// The one supported expectation, 100-continue, is matched case-insensitively
-/// (std.http compares it byte for byte). Returns false after responding.
-fn checkExpect(request: *std.http.Server.Request) !bool {
-    const expect = request.head.expect orelse return true;
-    if (std.ascii.eqlIgnoreCase(expect, "100-continue")) {
-        request.head.expect = "100-continue";
-        return true;
-    }
-    try fail(request, .expectation_failed, "Unsupported Expect header");
-    return false;
 }
 
 /// Generates a challenge and records it as pending. Returns null after
@@ -577,7 +565,7 @@ fn readJsonPost(auth: *const Auth, request: *std.http.Server.Request, read_buf: 
         try fail(request, .bad_request, "Invalid body framing");
         return null;
     }
-    if (!try checkExpect(request)) return null;
+    if (!try server.checkExpect(request)) return null;
     if (!auth.sameOrigin(request)) {
         try fail(request, .forbidden, "Cross-origin request");
         return null;
