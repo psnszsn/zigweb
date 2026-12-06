@@ -340,3 +340,49 @@ test "migrate's rebuild name never matches one a view uses" {
     defer view.deinit();
     try t.expectEqual(1, view.int(0));
 }
+
+test "migrate refuses to drop a full-text index an unmanaged table references" {
+    const conn = openMemory();
+    defer conn.close();
+    conn.execNoArgs("PRAGMA foreign_keys = true") catch unreachable;
+    // Dropping `docs` drops its shadow table `docs_data` too.
+    try conn.execNoArgs(
+        \\CREATE VIRTUAL TABLE docs USING fts5(body);
+        \\INSERT INTO docs (body) VALUES ('x');
+        \\CREATE TABLE _litestream_child (id INTEGER PRIMARY KEY, data INTEGER REFERENCES docs_data(id));
+        \\INSERT INTO _litestream_child (id, data) VALUES (1, 1);
+    );
+    const NewTables = struct {
+        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY)" };
+    };
+    try t.expectError(error.DanglingForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
+    try t.expect(tableExists(conn, "docs") and tableExists(conn, "docs_data"));
+}
+
+test "migrate accepts a table named like a pragma function" {
+    const conn = openMemory();
+    defer conn.close();
+    const NewTables = struct {
+        pub const odd: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS pragma_foreign_key_list (id INTEGER PRIMARY KEY)" };
+        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY, odd INTEGER REFERENCES pragma_foreign_key_list(id))" };
+    };
+    try migrate.migrateSchema(NewTables, t.allocator, conn);
+    try t.expect(tableExists(conn, "pragma_foreign_key_list"));
+}
+
+test "migrate's rebuild name never matches a temporary table's" {
+    const conn = openMemory();
+    defer conn.close();
+    try conn.execNoArgs(
+        \\CREATE TABLE a (id INTEGER PRIMARY KEY);
+        \\INSERT INTO a (id) VALUES (1);
+        \\CREATE TEMP TABLE a_X (id INTEGER PRIMARY KEY, n INTEGER);
+    );
+    const NewTables = struct {
+        pub const a: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY, n INTEGER)" };
+    };
+    try migrate.migrateSchema(NewTables, t.allocator, conn);
+    const count = (try conn.row("SELECT count(*) FROM main.a", .{})).?;
+    defer count.deinit();
+    try t.expectEqual(1, count.int(0));
+}
