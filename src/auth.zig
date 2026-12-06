@@ -7,11 +7,20 @@ const EcdsaP256Sha256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const base64url = std.base64.url_safe_no_pad;
 const Database = @import("Database.zig");
+const server = @import("server.zig");
 
 const log = std.log.scoped(.auth);
 
 const max_pending = 64;
 const challenge_timeout = Io.Duration.fromSeconds(5 * 60);
+/// WebAuthn caps credential IDs at 1023 bytes. Registration and login share
+/// the limit so every credential that registers can also log in.
+const max_cred_id_len = 1023;
+/// RFC 1035 limit on a domain name's length.
+const max_cookie_domain_len = 253;
+/// Fits the session cookie with every attribute and the longest domain.
+const cookie_buf_len = 128 + max_cookie_domain_len;
+const session_max_age = 31536000;
 
 const PendingChallenge = struct {
     challenge: [32]u8,
@@ -25,9 +34,13 @@ pub const Config = struct {
     debug_bypass: bool = false,
     secure_cookie: bool = true,
     /// When set, session cookies carry `Domain=<value>` so subdomains
-    /// (e.g. a forward_auth-gated service) receive them too.
+    /// (e.g. a forward_auth-gated service) receive them too. Every matching
+    /// subdomain then sees the session token. Registration is open, so a
+    /// gate that only checks for a session admits anyone who registers.
     cookie_domain: ?[]const u8 = null,
 };
+
+pub const InitError = error{InvalidCookieDomain};
 
 config: Config,
 mutex: *Io.Mutex,
@@ -59,7 +72,8 @@ pub const Queries = struct {
     ),
 };
 
-pub fn init(auth: *Auth, cfg: Config, mtx: *Io.Mutex) void {
+pub fn init(auth: *Auth, cfg: Config, mtx: *Io.Mutex) InitError!void {
+    if (cfg.cookie_domain) |d| if (!validCookieDomain(d)) return error.InvalidCookieDomain;
     auth.* = .{
         .config = cfg,
         .mutex = mtx,
@@ -77,21 +91,7 @@ pub const Ctx = struct {
 
     pub fn handleRegisterChallenge(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
         const auth = ctx.auth;
-        var challenge: [32]u8 = undefined;
-        io.random(&challenge);
-
-        const now = Io.Timestamp.now(io, .real);
-
-        {
-            auth.mutex.lockUncancelable(io);
-            defer auth.mutex.unlock(io);
-
-            auth.evictExpiredChallenges(now);
-            if (auth.pending_challenges.capacity == auth.pending_challenges.items.len) {
-                _ = auth.pending_challenges.orderedRemove(0);
-            }
-            auth.pending_challenges.appendAssumeCapacity(.{ .challenge = challenge, .timestamp = now });
-        }
+        const challenge = try auth.issueChallenge(request, io) orelse return;
 
         var challenge_b64_buf: [64]u8 = undefined;
         const challenge_b64 = base64url.Encoder.encode(&challenge_b64_buf, &challenge);
@@ -106,8 +106,8 @@ pub const Ctx = struct {
         });
 
         try body_writer.writer.print(
-            \\{{"challenge":"{s}","rp":{{"name":"{s}"}},"pubKeyCredParams":[{{"type":"public-key","alg":-7}}],"authenticatorSelection":{{"userVerification":"preferred","residentKey":"preferred"}},"user":{{"id":"{s}","name":"user","displayName":"User"}}}}
-        , .{ challenge_b64, auth.config.app_name, challenge_b64 });
+            \\{{"challenge":"{s}","rp":{{"name":{f},"id":{f}}},"pubKeyCredParams":[{{"type":"public-key","alg":-7}}],"authenticatorSelection":{{"userVerification":"preferred","residentKey":"preferred"}},"user":{{"id":"{s}","name":"user","displayName":"User"}}}}
+        , .{ challenge_b64, std.json.fmt(auth.config.app_name, .{}), std.json.fmt(auth.config.rp_id, .{}), challenge_b64 });
         try body_writer.end();
     }
 
@@ -117,14 +117,10 @@ pub const Ctx = struct {
         const qs = ctx.qs;
         var read_buf: [4096]u8 = undefined;
         var body_buf: [4096]u8 = undefined;
-        const body = readBody(request, &read_buf, &body_buf) orelse {
-            try request.respond("Bad Request", .{ .status = .bad_request });
-            return;
-        };
+        const body = try auth.readJsonPost(request, &read_buf, &body_buf) orelse return;
 
         const parsed = std.json.parseFromSlice(RegisterRequest, std.heap.smp_allocator, body, .{ .ignore_unknown_fields = true }) catch {
-            try request.respond("Invalid JSON", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid JSON");
         };
         defer parsed.deinit();
         const reg = parsed.value;
@@ -132,63 +128,51 @@ pub const Ctx = struct {
         // Decode clientDataJSON
         var client_data_raw: [1024]u8 = undefined;
         const client_data_len = base64url.Decoder.calcSizeForSlice(reg.clientDataJSON) catch {
-            try request.respond("Invalid base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid base64");
         };
         if (client_data_len > client_data_raw.len) {
-            try request.respond("clientDataJSON too large", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "clientDataJSON too large");
         }
         base64url.Decoder.decode(&client_data_raw, reg.clientDataJSON) catch {
-            try request.respond("Invalid base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid base64");
         };
         const client_data_json = client_data_raw[0..client_data_len];
 
         // Parse and verify clientDataJSON
         const client_data = std.json.parseFromSlice(ClientData, std.heap.smp_allocator, client_data_json, .{ .ignore_unknown_fields = true }) catch {
-            try request.respond("Invalid clientDataJSON", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid clientDataJSON");
         };
         defer client_data.deinit();
 
         if (!std.mem.eql(u8, client_data.value.type, "webauthn.create")) {
-            try request.respond("Wrong type", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Wrong type");
         }
         if (!std.mem.eql(u8, client_data.value.origin, auth.config.origin)) {
-            try request.respond("Wrong origin", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Wrong origin");
         }
 
         // Verify challenge
         var challenge_raw: [32]u8 = undefined;
         const chal_len = base64url.Decoder.calcSizeForSlice(client_data.value.challenge) catch {
-            try request.respond("Invalid challenge base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid challenge base64");
         };
         if (chal_len != 32) {
-            try request.respond("Invalid challenge length", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid challenge length");
         }
         base64url.Decoder.decode(&challenge_raw, client_data.value.challenge) catch {
-            try request.respond("Invalid challenge base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid challenge base64");
         };
 
         // Decode attestationObject (CBOR)
         var att_raw: [2048]u8 = undefined;
         const att_len = base64url.Decoder.calcSizeForSlice(reg.attestationObject) catch {
-            try request.respond("Invalid attestation base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid attestation base64");
         };
         if (att_len > att_raw.len) {
-            try request.respond("attestationObject too large", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "attestationObject too large");
         }
         base64url.Decoder.decode(&att_raw, reg.attestationObject) catch {
-            try request.respond("Invalid attestation base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid attestation base64");
         };
         const att_bytes = att_raw[0..att_len];
 
@@ -196,29 +180,25 @@ pub const Ctx = struct {
         var auth_data_slice: []const u8 = undefined;
         const att_parsed = parseAttestationObject(att_bytes, &auth_data_slice);
         if (!att_parsed) {
-            try request.respond("Invalid attestation object", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid attestation object");
         }
 
         // Parse authData: rpIdHash(32) + flags(1) + signCount(4) + aaguid(16) + credIdLen(2) + credId + coseKey
         if (auth_data_slice.len < 55) {
-            try request.respond("authData too short", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "authData too short");
         }
 
         // Verify rpIdHash
         var expected_rp_hash: [32]u8 = undefined;
         Sha256.hash(auth.config.rp_id, &expected_rp_hash, .{});
         if (!std.mem.eql(u8, auth_data_slice[0..32], &expected_rp_hash)) {
-            try request.respond("rpIdHash mismatch", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "rpIdHash mismatch");
         }
 
         // Verify flags: UP (bit 0) and AT (bit 6) must be set for registration
         const flags = auth_data_slice[32];
         if (flags & 0x41 != 0x41) {
-            try request.respond("Missing UP or AT flag", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Missing UP or AT flag");
         }
 
         // aaguid at offset 37..53, credIdLen at 53..55
@@ -226,9 +206,11 @@ pub const Ctx = struct {
         const cred_data_start: usize = 55;
         const cred_data_end = cred_data_start + cred_id_len;
 
+        if (cred_id_len == 0 or cred_id_len > max_cred_id_len) {
+            return fail(request, .bad_request, "Invalid credential ID length");
+        }
         if (auth_data_slice.len < cred_data_end) {
-            try request.respond("authData truncated", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "authData truncated");
         }
 
         const cred_id_bytes = auth_data_slice[cred_data_start..cred_data_end];
@@ -236,29 +218,24 @@ pub const Ctx = struct {
 
         // Parse COSE key to get public key
         const pub_key = parseCoseKey(cose_key_bytes) catch {
-            try request.respond("Invalid COSE key", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid COSE key");
         };
 
         // Serialize public key to SEC1 uncompressed (65 bytes)
         const sec1 = pub_key.toUncompressedSec1();
 
-        // Consume challenge under lock
-        {
-            auth.mutex.lockUncancelable(io);
-            defer auth.mutex.unlock(io);
-
-            if (!auth.consumeChallenge(challenge_raw, Io.Timestamp.now(io, .real))) {
-                try request.respond("Unknown challenge", .{ .status = .bad_request });
-                return;
-            }
+        if (!auth.consumeChallengeLocked(challenge_raw, io)) {
+            return fail(request, .bad_request, "Unknown challenge");
         }
 
-        // DB ops outside lock
         qs.insert_credential.run(@src(), db, .{
             zqlite.blob(cred_id_bytes),
             zqlite.blob(&sec1),
-        }) catch db.fatal(@src());
+        }) catch |err| {
+            if (err == error.ConstraintUnique) return fail(request, .conflict, "Credential already registered");
+            log.err("insert credential failed: {s}", .{db.conn.lastError()});
+            return fail(request, .internal_server_error, "Internal Server Error");
+        };
 
         log.info("Registered credential ({} bytes)", .{cred_id_bytes.len});
 
@@ -271,21 +248,7 @@ pub const Ctx = struct {
 
     pub fn handleLoginChallenge(ctx: Ctx, request: *std.http.Server.Request, io: Io) !void {
         const auth = ctx.auth;
-        var challenge: [32]u8 = undefined;
-        io.random(&challenge);
-
-        const now = Io.Timestamp.now(io, .real);
-
-        {
-            auth.mutex.lockUncancelable(io);
-            defer auth.mutex.unlock(io);
-
-            auth.evictExpiredChallenges(now);
-            if (auth.pending_challenges.capacity == auth.pending_challenges.items.len) {
-                _ = auth.pending_challenges.orderedRemove(0);
-            }
-            auth.pending_challenges.appendAssumeCapacity(.{ .challenge = challenge, .timestamp = now });
-        }
+        const challenge = try auth.issueChallenge(request, io) orelse return;
 
         var challenge_b64_buf: [64]u8 = undefined;
         const challenge_b64 = base64url.Encoder.encode(&challenge_b64_buf, &challenge);
@@ -300,8 +263,8 @@ pub const Ctx = struct {
         });
 
         try body_writer.writer.print(
-            \\{{"challenge":"{s}","rpId":"{s}","userVerification":"preferred"}}
-        , .{ challenge_b64, auth.config.rp_id });
+            \\{{"challenge":"{s}","rpId":{f},"userVerification":"preferred"}}
+        , .{ challenge_b64, std.json.fmt(auth.config.rp_id, .{}) });
         try body_writer.end();
     }
 
@@ -311,14 +274,10 @@ pub const Ctx = struct {
         const qs = ctx.qs;
         var read_buf: [4096]u8 = undefined;
         var body_buf: [4096]u8 = undefined;
-        const body = readBody(request, &read_buf, &body_buf) orelse {
-            try request.respond("Bad Request", .{ .status = .bad_request });
-            return;
-        };
+        const body = try auth.readJsonPost(request, &read_buf, &body_buf) orelse return;
 
         const parsed = std.json.parseFromSlice(LoginRequest, std.heap.smp_allocator, body, .{ .ignore_unknown_fields = true }) catch {
-            try request.respond("Invalid JSON", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid JSON");
         };
         defer parsed.deinit();
         const login = parsed.value;
@@ -326,112 +285,91 @@ pub const Ctx = struct {
         // Decode clientDataJSON
         var client_data_raw: [1024]u8 = undefined;
         const client_data_len = base64url.Decoder.calcSizeForSlice(login.clientDataJSON) catch {
-            try request.respond("Invalid base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid base64");
         };
         if (client_data_len > client_data_raw.len) {
-            try request.respond("clientDataJSON too large", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "clientDataJSON too large");
         }
         base64url.Decoder.decode(&client_data_raw, login.clientDataJSON) catch {
-            try request.respond("Invalid base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid base64");
         };
         const client_data_json = client_data_raw[0..client_data_len];
 
         // Parse and verify clientDataJSON
         const client_data = std.json.parseFromSlice(ClientData, std.heap.smp_allocator, client_data_json, .{ .ignore_unknown_fields = true }) catch {
-            try request.respond("Invalid clientDataJSON", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid clientDataJSON");
         };
         defer client_data.deinit();
 
         if (!std.mem.eql(u8, client_data.value.type, "webauthn.get")) {
-            try request.respond("Wrong type", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Wrong type");
         }
         if (!std.mem.eql(u8, client_data.value.origin, auth.config.origin)) {
-            try request.respond("Wrong origin", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Wrong origin");
         }
 
         // Verify challenge
         var challenge_raw: [32]u8 = undefined;
         const chal_len = base64url.Decoder.calcSizeForSlice(client_data.value.challenge) catch {
-            try request.respond("Invalid challenge base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid challenge base64");
         };
         if (chal_len != 32) {
-            try request.respond("Invalid challenge length", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid challenge length");
         }
         base64url.Decoder.decode(&challenge_raw, client_data.value.challenge) catch {
-            try request.respond("Invalid challenge base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid challenge base64");
         };
 
         // Decode credential ID
-        var cred_id_raw: [128]u8 = undefined;
+        var cred_id_raw: [max_cred_id_len]u8 = undefined;
         const cred_id_len = base64url.Decoder.calcSizeForSlice(login.id) catch {
-            try request.respond("Invalid credential ID base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid credential ID base64");
         };
-        if (cred_id_len > 128) {
-            try request.respond("Credential ID too long", .{ .status = .bad_request });
-            return;
+        if (cred_id_len > cred_id_raw.len) {
+            return fail(request, .bad_request, "Credential ID too long");
         }
         base64url.Decoder.decode(&cred_id_raw, login.id) catch {
-            try request.respond("Invalid credential ID base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid credential ID base64");
         };
 
         // Decode authenticatorData
         var auth_data_raw: [512]u8 = undefined;
         const auth_data_len = base64url.Decoder.calcSizeForSlice(login.authenticatorData) catch {
-            try request.respond("Invalid authenticatorData base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid authenticatorData base64");
         };
         if (auth_data_len > auth_data_raw.len) {
-            try request.respond("authenticatorData too large", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "authenticatorData too large");
         }
         base64url.Decoder.decode(&auth_data_raw, login.authenticatorData) catch {
-            try request.respond("Invalid authenticatorData base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid authenticatorData base64");
         };
         const auth_data = auth_data_raw[0..auth_data_len];
 
         // Decode signature
         var sig_raw: [256]u8 = undefined;
         const sig_len = base64url.Decoder.calcSizeForSlice(login.signature) catch {
-            try request.respond("Invalid signature base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid signature base64");
         };
         if (sig_len > sig_raw.len) {
-            try request.respond("Signature too large", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Signature too large");
         }
         base64url.Decoder.decode(&sig_raw, login.signature) catch {
-            try request.respond("Invalid signature base64", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid signature base64");
         };
 
         // Verify rpIdHash
         if (auth_data_len < 37) {
-            try request.respond("authenticatorData too short", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "authenticatorData too short");
         }
         var expected_rp_hash: [32]u8 = undefined;
         Sha256.hash(auth.config.rp_id, &expected_rp_hash, .{});
         if (!std.mem.eql(u8, auth_data[0..32], &expected_rp_hash)) {
-            try request.respond("rpIdHash mismatch", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "rpIdHash mismatch");
         }
 
         // Verify UP flag (bit 0) must be set for login
         if (auth_data[32] & 0x01 != 0x01) {
-            try request.respond("Missing UP flag", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Missing UP flag");
         }
 
         // Verify signature: signed_data = authenticatorData ++ sha256(clientDataJSON)
@@ -442,18 +380,15 @@ pub const Ctx = struct {
         @memcpy(signed_data[auth_data_len .. auth_data_len + 32], &client_data_hash);
 
         const sig = EcdsaP256Sha256.Signature.fromDer(sig_raw[0..sig_len]) catch {
-            try request.respond("Invalid signature format", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Invalid signature format");
         };
 
-        // DB ops outside lock
         const row = qs.select_credential.run(@src(), db, .{
             zqlite.blob(cred_id_raw[0..cred_id_len]),
         });
 
         if (row == null) {
-            try request.respond("Unknown credential", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Unknown credential");
         }
 
         // Copy the credential out and release the cursor before the session
@@ -467,52 +402,43 @@ pub const Ctx = struct {
             defer cred_row.deinit();
             const sec1_blob = cred_row.textNoDupe(.public_key);
             if (sec1_blob.len != sec1.len) {
-                try request.respond("Corrupted credential", .{ .status = .internal_server_error });
-                return;
+                return fail(request, .internal_server_error, "Corrupted credential");
             }
             @memcpy(&sec1, sec1_blob);
             break :blk cred_row.get(.id);
         };
 
         const pub_key = EcdsaP256Sha256.PublicKey.fromSec1(&sec1) catch {
-            try request.respond("Corrupted credential key", .{ .status = .internal_server_error });
-            return;
+            return fail(request, .internal_server_error, "Corrupted credential key");
         };
 
         sig.verify(signed_data[0 .. auth_data_len + 32], pub_key) catch {
-            try request.respond("Signature verification failed", .{ .status = .bad_request });
-            return;
+            return fail(request, .bad_request, "Signature verification failed");
         };
 
-        // Consume challenge under lock (after successful signature verification)
-        {
-            auth.mutex.lockUncancelable(io);
-            defer auth.mutex.unlock(io);
-
-            if (!auth.consumeChallenge(challenge_raw, Io.Timestamp.now(io, .real))) {
-                try request.respond("Unknown challenge", .{ .status = .bad_request });
-                return;
-            }
+        // Consumed only after the signature verifies, so a failed attempt
+        // doesn't burn a valid challenge.
+        if (!auth.consumeChallengeLocked(challenge_raw, io)) {
+            return fail(request, .bad_request, "Unknown challenge");
         }
 
-        // Generate session token and insert
         var token: [16]u8 = undefined;
-        io.random(&token);
+        io.randomSecure(&token) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
+        };
 
         qs.insert_session.run(@src(), db, .{
             zqlite.blob(&token),
             cred_db_id,
-        }) catch db.fatal(@src());
+        }) catch {
+            log.err("insert session failed: {s}", .{db.conn.lastError()});
+            return fail(request, .internal_server_error, "Internal Server Error");
+        };
 
         const token_hex = std.fmt.bytesToHex(token, .lower);
-        var cookie_buf: [256]u8 = undefined;
-        var domain_buf: [96]u8 = undefined;
-        const secure_suffix: []const u8 = if (auth.config.secure_cookie) "; Secure" else "";
-        const domain_suffix: []const u8 = if (auth.config.cookie_domain) |d|
-            std.fmt.bufPrint(&domain_buf, "; Domain={s}", .{d}) catch unreachable
-        else
-            "";
-        const cookie = std.fmt.bufPrint(&cookie_buf, "session={s}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000{s}{s}", .{ token_hex, secure_suffix, domain_suffix }) catch unreachable;
+        var cookie_buf: [cookie_buf_len]u8 = undefined;
+        const cookie = auth.sessionCookie(&cookie_buf, &token_hex, session_max_age);
 
         log.info("Login successful, session created", .{});
 
@@ -525,22 +451,23 @@ pub const Ctx = struct {
     }
 
     pub fn handleLogout(ctx: Ctx, request: *std.http.Server.Request, _: Io) !void {
+        server.normalizeEmptyBody(request);
+        if (!ctx.auth.sameOrigin(request)) return fail(request, .forbidden, "Cross-origin request");
+
         const token = parseSessionToken(request);
         if (token) |t| {
             ctx.qs.delete_session.run(@src(), ctx.db, .{
                 zqlite.blob(&t),
-            }) catch ctx.db.fatal(@src());
+            }) catch {
+                log.err("delete session failed: {s}", .{ctx.db.conn.lastError()});
+                return fail(request, .internal_server_error, "Internal Server Error");
+            };
         }
 
-        // The clear must repeat the Domain attribute or a domain-scoped
-        // session cookie survives logout.
-        var cookie_buf: [192]u8 = undefined;
-        var domain_buf: [96]u8 = undefined;
-        const domain_suffix: []const u8 = if (ctx.auth.config.cookie_domain) |d|
-            std.fmt.bufPrint(&domain_buf, "; Domain={s}", .{d}) catch unreachable
-        else
-            "";
-        const cookie = std.fmt.bufPrint(&cookie_buf, "session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{s}", .{domain_suffix}) catch unreachable;
+        // The clear repeats every attribute, Domain in particular, or a
+        // domain-scoped session cookie survives logout.
+        var cookie_buf: [cookie_buf_len]u8 = undefined;
+        const cookie = ctx.auth.sessionCookie(&cookie_buf, "", 0);
         try request.respond("", .{
             .status = .see_other,
             .extra_headers = &.{
@@ -565,6 +492,121 @@ pub const Ctx = struct {
         return null;
     }
 };
+
+/// Error responses close the connection. The request body may be unread, and
+/// draining an arbitrarily large one just to reuse the connection isn't worth it.
+fn fail(request: *std.http.Server.Request, status: std.http.Status, msg: []const u8) !void {
+    // A final status may replace `100 Continue` (RFC 9110 §10.1.1). Without
+    // this, respond() refuses to answer an unrecognized expectation at all.
+    request.head.expect = null;
+    try request.respond(msg, .{ .status = status, .keep_alive = false });
+}
+
+/// Generates a challenge and records it as pending. Returns null after
+/// responding with an error.
+fn issueChallenge(auth: *Auth, request: *std.http.Server.Request, io: Io) !?[32]u8 {
+    var challenge: [32]u8 = undefined;
+    io.randomSecure(&challenge) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.EntropyUnavailable => {
+            try fail(request, .service_unavailable, "Entropy unavailable");
+            return null;
+        },
+    };
+
+    const now = Io.Timestamp.now(io, .real);
+    auth.mutex.lockUncancelable(io);
+    defer auth.mutex.unlock(io);
+
+    auth.evictExpiredChallenges(now);
+    if (auth.pending_challenges.capacity == auth.pending_challenges.items.len) {
+        _ = auth.pending_challenges.orderedRemove(0);
+    }
+    auth.pending_challenges.appendAssumeCapacity(.{ .challenge = challenge, .timestamp = now });
+    return challenge;
+}
+
+fn consumeChallengeLocked(auth: *Auth, challenge: [32]u8, io: Io) bool {
+    auth.mutex.lockUncancelable(io);
+    defer auth.mutex.unlock(io);
+    return auth.consumeChallenge(challenge, Io.Timestamp.now(io, .real));
+}
+
+/// Browsers send `Origin` on every POST, so a missing or foreign one means
+/// the request didn't come from the app's own pages (login CSRF).
+fn sameOrigin(auth: *const Auth, request: *std.http.Server.Request) bool {
+    const origin = headerValue(request, "origin") orelse return false;
+    return std.mem.eql(u8, origin, auth.config.origin);
+}
+
+fn headerValue(request: *std.http.Server.Request, name: []const u8) ?[]const u8 {
+    var iter = request.iterateHeaders();
+    while (iter.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, name)) return header.value;
+    }
+    return null;
+}
+
+fn isJsonContentType(value: []const u8) bool {
+    const media_type = std.mem.trim(u8, value[0 .. std.mem.indexOfScalar(u8, value, ';') orelse value.len], " \t");
+    return std.ascii.eqlIgnoreCase(media_type, "application/json");
+}
+
+/// Checks a ceremony POST (same origin, JSON body) and reads its body.
+/// Returns null after responding with an error.
+fn readJsonPost(auth: *const Auth, request: *std.http.Server.Request, read_buf: []u8, body_buf: []u8) !?[]const u8 {
+    server.normalizeEmptyBody(request);
+    // Header checks come first: reading the body invalidates header strings.
+    if (!auth.sameOrigin(request)) {
+        try fail(request, .forbidden, "Cross-origin request");
+        return null;
+    }
+    const content_type = headerValue(request, "content-type") orelse "";
+    if (!isJsonContentType(content_type)) {
+        try fail(request, .unsupported_media_type, "Expected application/json");
+        return null;
+    }
+
+    const len = request.head.content_length orelse {
+        try fail(request, .length_required, "Content-Length required");
+        return null;
+    };
+    if (len == 0 or len > body_buf.len) {
+        try fail(request, .bad_request, "Bad Request");
+        return null;
+    }
+    const n: usize = @intCast(len);
+    const reader = request.readerExpectContinue(read_buf) catch |err| switch (err) {
+        error.HttpExpectationFailed => {
+            try fail(request, .expectation_failed, "Unsupported Expect header");
+            return null;
+        },
+        error.WriteFailed => return error.WriteFailed,
+    };
+    reader.readSliceAll(body_buf[0..n]) catch {
+        try fail(request, .bad_request, "Bad Request");
+        return null;
+    };
+    return body_buf[0..n];
+}
+
+/// `value` is the token hex, or empty with `max_age` 0 to clear the cookie.
+fn sessionCookie(auth: *const Auth, buf: *[cookie_buf_len]u8, value: []const u8, max_age: u32) []const u8 {
+    const secure: []const u8 = if (auth.config.secure_cookie) "; Secure" else "";
+    const domain = auth.config.cookie_domain orelse "";
+    const domain_attr: []const u8 = if (auth.config.cookie_domain != null) "; Domain=" else "";
+    // init caps the domain length, and buf is sized for the longest one.
+    return std.fmt.bufPrint(buf, "session={s}; HttpOnly; SameSite=Lax; Path=/; Max-Age={d}{s}{s}{s}", .{ value, max_age, secure, domain_attr, domain }) catch unreachable;
+}
+
+fn validCookieDomain(domain: []const u8) bool {
+    if (domain.len == 0 or domain.len > max_cookie_domain_len) return false;
+    for (domain) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '.' => {},
+        else => return false,
+    };
+    return true;
+}
 
 fn isExpired(timestamp: Io.Timestamp, now: Io.Timestamp) bool {
     return timestamp.durationTo(now).nanoseconds > challenge_timeout.nanoseconds;
@@ -654,15 +696,6 @@ test "session cookie is accepted at the start or after a delimiter" {
     const token = "0123456789abcdef0123456789abcdef";
     try std.testing.expectEqualStrings(token, getSessionCookieValue("session=" ++ token).?);
     try std.testing.expectEqualStrings(token, getSessionCookieValue("other=x; session=" ++ token).?);
-}
-
-fn readBody(request: *std.http.Server.Request, read_buf: []u8, body_buf: []u8) ?[]const u8 {
-    const len = request.head.content_length orelse return null;
-    if (len == 0 or len > body_buf.len) return null;
-    const n: usize = @intCast(len);
-    var reader = request.readerExpectNone(read_buf);
-    reader.readSliceAll(body_buf[0..n]) catch return null;
-    return body_buf[0..n];
 }
 
 fn parseAttestationObject(data: []const u8, auth_data_out: *[]const u8) bool {
@@ -758,4 +791,54 @@ fn readBytes(iter: *[]const u8) ?[]const u8 {
     var val: []const u8 = undefined;
     if (cbor.matchString(iter, &val) catch return null) return val;
     return null;
+}
+
+test "init rejects cookie domains that would overflow or inject into Set-Cookie" {
+    var mutex: Io.Mutex = .init;
+    var auth: Auth = undefined;
+    const base: Config = .{ .app_name = "t", .origin = "https://example.com", .rp_id = "example.com" };
+
+    var cfg = base;
+    cfg.cookie_domain = "example.com; Path=/evil";
+    try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, &mutex));
+    cfg.cookie_domain = "";
+    try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, &mutex));
+    const too_long: [max_cookie_domain_len + 1]u8 = @splat('a');
+    cfg.cookie_domain = &too_long;
+    try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, &mutex));
+    cfg.cookie_domain = "sub.example.com";
+    try auth.init(cfg, &mutex);
+}
+
+test "session cookie fits the longest accepted domain" {
+    var mutex: Io.Mutex = .init;
+    var auth: Auth = undefined;
+    const domain_buf: [max_cookie_domain_len]u8 = @splat('a');
+    const domain: []const u8 = &domain_buf;
+    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x", .cookie_domain = domain }, &mutex);
+
+    var buf: [cookie_buf_len]u8 = undefined;
+    const cookie = auth.sessionCookie(&buf, "0123456789abcdef0123456789abcdef", session_max_age);
+    try std.testing.expect(std.mem.startsWith(u8, cookie, "session=0123456789abcdef0123456789abcdef; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000; Secure; Domain="));
+    try std.testing.expect(std.mem.endsWith(u8, cookie, domain));
+}
+
+test "clearing cookie repeats Domain and Secure" {
+    var mutex: Io.Mutex = .init;
+    var auth: Auth = undefined;
+    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x", .cookie_domain = "example.com" }, &mutex);
+
+    var buf: [cookie_buf_len]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure; Domain=example.com",
+        auth.sessionCookie(&buf, "", 0),
+    );
+}
+
+test "JSON content type accepts parameters and rejects form encodings" {
+    try std.testing.expect(isJsonContentType("application/json"));
+    try std.testing.expect(isJsonContentType("Application/JSON; charset=utf-8"));
+    try std.testing.expect(!isJsonContentType("text/plain"));
+    try std.testing.expect(!isJsonContentType("application/x-www-form-urlencoded"));
+    try std.testing.expect(!isJsonContentType(""));
 }

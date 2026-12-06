@@ -28,10 +28,10 @@ pub fn main(init: std.process.Init) !void {
 
     var mutex: Io.Mutex = .init;
 
-    const is_debug = @import("builtin").mode == .Debug;
+    const is_debug = @import("builtin").mode == .debug;
     const bypass_login = @import("build_options").bypass_login;
     var auth: zigweb.Auth = undefined;
-    auth.init(.{
+    try auth.init(.{
         .app_name = "ZigWeb Demo",
         .origin = if (is_debug) "http://localhost:8080" else "https://demo.example.com",
         .rp_id = if (is_debug) "localhost" else "demo.example.com",
@@ -125,6 +125,7 @@ pub const Target = struct {
 
 fn serveRequest(request: *std.http.Server.Request, io: Io, web_dir: Io.Dir, app: *const App) !void {
     const t = Target.parse(request.head.target);
+    zigweb.server.normalizeEmptyBody(request);
     const auth_ctx: zigweb.Auth.Ctx = .{ .auth = app.auth, .db = app.db.*, .qs = app.auth_qs };
 
     // ── Public routes ────────────────────────────────────────────────

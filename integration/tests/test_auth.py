@@ -45,10 +45,16 @@ def test_logout_clears_session(auth_page):
     page.wait_for_url(BASE_URL + "/")
     expect(page.locator('a[href="/notes"]')).to_be_visible()
 
-    # Logout
-    page.goto(BASE_URL + "/auth/logout")
-    page.wait_for_url(BASE_URL + "/")
+    session = next(c for c in page.context.cookies() if c["name"] == "session")
 
+    # Logout
+    page.click("#btn-logout")
+    expect(page.locator("#btn-login")).to_be_visible()
+
+    # The old token no longer authenticates, even if replayed
+    page.context.add_cookies([session])
+    page.goto(BASE_URL + "/notes")
+    page.wait_for_url(BASE_URL + "/")
     expect(page.locator("#btn-login")).to_be_visible()
 
 

@@ -109,6 +109,17 @@ fn serveFileInner(request: *std.http.Server.Request, io: Io, dir: Io.Dir, path: 
 }
 
 /// Send a 303 See Other redirect.
+/// A request with neither Content-Length nor Transfer-Encoding has an empty
+/// body (RFC 9112 §6.3), but std.http.Server asserts one of them is set when
+/// it discards an unread POST body before responding. Call this before
+/// responding to a POST to record the empty body explicitly.
+pub fn normalizeEmptyBody(request: *std.http.Server.Request) void {
+    const head = &request.head;
+    if (head.method.requestHasBody() and head.transfer_encoding == .none and head.content_length == null) {
+        head.content_length = 0;
+    }
+}
+
 pub fn redirect(request: *std.http.Server.Request, location: []const u8) !void {
     try request.respond("", .{
         .status = .see_other,
