@@ -47,10 +47,26 @@ pub fn init(conn: zqlite.Conn) !void {
 
 // -- Base table definitions --
 
+/// One row per person. `handle` is the WebAuthn user handle: 64 random
+/// bytes, stable for the user and opaque, so it reveals nothing about them.
+pub const users: Table = .{
+    .schema =
+    \\CREATE TABLE IF NOT EXISTS auth_users (
+    \\  id          INTEGER PRIMARY KEY,
+    \\  handle      BLOB NOT NULL UNIQUE,
+    \\  created     INTEGER NOT NULL DEFAULT (unixepoch())
+    \\);
+    ,
+};
+
+/// A passkey, owned by one user. The table is `auth_credentials`, not
+/// `credentials`, so the migrator drops the old table, whose rows had no
+/// user and could not be copied over.
 pub const credentials: Table = .{
     .schema =
-    \\CREATE TABLE IF NOT EXISTS credentials (
+    \\CREATE TABLE IF NOT EXISTS auth_credentials (
     \\  id          INTEGER PRIMARY KEY,
+    \\  user        INTEGER NOT NULL REFERENCES auth_users(id),
     \\  cred_id     BLOB NOT NULL UNIQUE,
     \\  public_key  BLOB NOT NULL,
     \\  created     INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -62,12 +78,14 @@ pub const credentials: Table = .{
 
 /// Keyed by the SHA-256 of the cookie's token, never the token itself.
 /// `created` and `last_seen` are unix seconds; `Auth` rejects and sweeps
-/// expired rows.
+/// expired rows. The table is `auth_user_sessions`: the migrator drops the
+/// old `auth_sessions`, whose rows named a credential id that the new
+/// credentials table would hand to someone else.
 pub const sessions: Table = .{
     .schema =
-    \\CREATE TABLE IF NOT EXISTS auth_sessions (
+    \\CREATE TABLE IF NOT EXISTS auth_user_sessions (
     \\  token_hash  BLOB PRIMARY KEY NOT NULL,
-    \\  credential  INTEGER NOT NULL REFERENCES credentials(id),
+    \\  user        INTEGER NOT NULL REFERENCES auth_users(id),
     \\  created     INTEGER NOT NULL,
     \\  last_seen   INTEGER NOT NULL
     \\);

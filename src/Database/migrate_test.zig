@@ -25,8 +25,7 @@ test "migrate creates all tables from empty db" {
 
     try migrate.migrateSchema(tables, t.allocator, conn);
 
-    try t.expect(tableExists(conn, "credentials"));
-    try t.expect(tableExists(conn, "auth_sessions"));
+    for ([_][]const u8{ "auth_users", "auth_credentials", "auth_user_sessions" }) |name| try t.expect(tableExists(conn, name));
 }
 
 test "migrate is idempotent on current schema" {
@@ -39,8 +38,19 @@ test "migrate is idempotent on current schema" {
     try migrate.migrateSchema(tables, t.allocator, conn);
     try migrate.migrateSchema(tables, t.allocator, conn);
 
-    try t.expect(tableExists(conn, "credentials"));
-    try t.expect(tableExists(conn, "auth_sessions"));
+    for ([_][]const u8{ "auth_users", "auth_credentials", "auth_user_sessions" }) |name| try t.expect(tableExists(conn, name));
+}
+
+/// The auth tables before users existed: credentials had no owner, and
+/// sessions named a credential.
+fn expectOldAuthTablesReplaced(conn: zqlite.Conn, old_sessions: []const u8) !void {
+    try migrate.migrateSchema(tables, t.allocator, conn);
+
+    try t.expect(!tableExists(conn, "credentials"));
+    try t.expect(!tableExists(conn, old_sessions));
+    const count = (try conn.row("SELECT (SELECT count(*) FROM auth_users), (SELECT count(*) FROM auth_credentials), (SELECT count(*) FROM auth_user_sessions)", .{})).?;
+    defer count.deinit();
+    for (0..3) |i| try t.expectEqual(0, count.int(i));
 }
 
 test "migrate drops the old plaintext sessions table" {
@@ -54,15 +64,21 @@ test "migrate drops the old plaintext sessions table" {
         \\INSERT INTO credentials (id, cred_id, public_key) VALUES (1, X'01', X'02');
         \\INSERT INTO sessions (token, credential) VALUES (X'00112233445566778899aabbccddeeff', 1);
     );
+    try expectOldAuthTablesReplaced(conn, "sessions");
+}
 
-    try migrate.migrateSchema(tables, t.allocator, conn);
+test "migrate drops the credential-keyed auth tables" {
+    const conn = openMemory();
+    defer conn.close();
 
-    try t.expect(!tableExists(conn, "sessions"));
-    try t.expect(tableExists(conn, "auth_sessions"));
-    const count = (try conn.row("SELECT (SELECT count(*) FROM auth_sessions), (SELECT count(*) FROM credentials)", .{})).?;
-    defer count.deinit();
-    try t.expectEqual(0, count.int(0));
-    try t.expectEqual(1, count.int(1));
+    conn.execNoArgs("PRAGMA foreign_keys = true") catch unreachable;
+    try conn.execNoArgs(
+        \\CREATE TABLE credentials (id INTEGER PRIMARY KEY, cred_id BLOB NOT NULL UNIQUE, public_key BLOB NOT NULL, created INTEGER NOT NULL DEFAULT (unixepoch()), last_seen INTEGER, name TEXT);
+        \\CREATE TABLE auth_sessions (token_hash BLOB PRIMARY KEY NOT NULL, credential INTEGER NOT NULL REFERENCES credentials(id), created INTEGER NOT NULL, last_seen INTEGER NOT NULL);
+        \\INSERT INTO credentials (id, cred_id, public_key) VALUES (1, X'01', X'02');
+        \\INSERT INTO auth_sessions (token_hash, credential, created, last_seen) VALUES (X'00', 1, 0, 0);
+    );
+    try expectOldAuthTablesReplaced(conn, "auth_sessions");
 }
 
 test "migrate drops removed tables" {
