@@ -285,6 +285,27 @@ def test_truncated_body_on_unread_routes_does_not_crash():
     assert_alive()
 
 
+def test_gate_does_not_invite_a_body_it_will_drop():
+    # The unauthenticated redirect leaves the body unread and closes, so it
+    # must not send 100 Continue first.
+    raw = (
+        f"POST /notes/add HTTP/1.1\r\nHost: {_url.netloc}\r\n"
+        "Content-Length: 5\r\nExpect: 100-continue\r\n\r\n"
+    ).encode()
+    assert status_lines(raw_exchange(raw)) == [b"HTTP/1.1 303 See Other"]
+    assert_alive()
+
+
+def test_header_hidden_behind_bare_lf_is_rejected():
+    smuggled = f"GET /auth/login-challenge HTTP/1.1\r\nHost: {_url.netloc}\r\n\r\n"
+    raw = (
+        f"GET /auth/register-challenge HTTP/1.1\r\nHost: {_url.netloc}\r\n"
+        f"X-Pad: a\nContent-Length: {len(smuggled)}\r\n\r\n{smuggled}"
+    ).encode()
+    assert status_lines(raw_exchange(raw)) == [b"HTTP/1.1 400 Bad Request"]
+    assert_alive()
+
+
 def test_conflicting_framing_is_rejected():
     raw = (
         f"POST /auth/login HTTP/1.1\r\nHost: {_url.netloc}\r\nOrigin: {BASE_URL}\r\n"

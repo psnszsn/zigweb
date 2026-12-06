@@ -34,7 +34,9 @@ pub const Response = struct {
         request: *std.http.Server.Request,
         options: std.http.Server.Request.RespondStreamingOptions,
     ) !void {
-        self.body_writer = try request.respondStreaming(&self.buffer, options);
+        var opts = options;
+        opts.respond_options.keep_alive = opts.respond_options.keep_alive and keepAliveOverUnreadBody(request);
+        self.body_writer = try request.respondStreaming(&self.buffer, opts);
     }
 
     pub fn html(self: *Response) Html {
@@ -115,6 +117,9 @@ fn serveFileInner(request: *std.http.Server.Request, io: Io, dir: Io.Dir, path: 
 /// reads header strings.
 ///
 /// Returns false, to be answered with `respondAndClose(.bad_request)`, for:
+/// - a bare CR or LF in the head. std.http splits header lines on CRLF only, so
+///   a header after a bare LF hides inside the previous one from std but not
+///   from a proxy that accepts LF;
 /// - whitespace between a header name and its colon (RFC 9112 §5.1);
 /// - a Content-Length that isn't plain decimal digits (std accepts `+` and `_`);
 /// - Transfer-Encoding codings that don't end in exactly one `chunked`, across
@@ -128,6 +133,13 @@ fn serveFileInner(request: *std.http.Server.Request, io: Io, dir: Io.Dir, path: 
 /// responding, so this records the empty body as `content_length = 0`.
 pub fn validateBodyFraming(request: *std.http.Server.Request) bool {
     const head = &request.head;
+    const head_bytes = request.head_buffer;
+    for (head_bytes, 0..) |c, i| switch (c) {
+        '\n' => if (i == 0 or head_bytes[i - 1] != '\r') return false,
+        '\r' => if (i + 1 == head_bytes.len or head_bytes[i + 1] != '\n') return false,
+        else => {},
+    };
+
     var has_transfer_encoding = false;
     var chunked_count: usize = 0;
     var last_coding_chunked = false;
@@ -183,13 +195,21 @@ pub fn checkExpect(request: *std.http.Server.Request) !bool {
     return false;
 }
 
-/// True when the request declares a body that hasn't been read. A response
-/// that keeps the connection alive must first drain that body, and std.http
-/// asserts when the client ends it early.
-fn hasUnreadBody(request: *const std.http.Server.Request) bool {
+/// Decides keep-alive for a response sent while the request body may be
+/// unread. Every response helper here applies it.
+///
+/// A response that keeps the connection alive must first drain the body.
+/// std.http asserts when the client ends that body early, or when it has no
+/// framing at all (no `validateBodyFraming` call). So when a body may be
+/// unread, the connection closes instead, and a pending `100 Continue` is
+/// dropped so the client isn't asked for a body the server will throw away.
+fn keepAliveOverUnreadBody(request: *std.http.Server.Request) bool {
     const head = request.head;
-    return request.server.reader.state == .received_head and head.method.requestHasBody() and
-        (head.transfer_encoding != .none or (head.content_length orelse 0) > 0);
+    if (request.server.reader.state != .received_head or !head.method.requestHasBody()) return true;
+    // Unframed (null length, no transfer coding) counts as unread: std can't drain it.
+    if (head.transfer_encoding == .none and (head.content_length orelse 1) == 0) return true;
+    request.head.expect = null;
+    return false;
 }
 
 /// Responds and ends the connection, even when the request body was fully
@@ -206,7 +226,7 @@ pub fn respondAndClose(request: *std.http.Server.Request, status: std.http.Statu
 pub fn redirect(request: *std.http.Server.Request, location: []const u8) !void {
     try request.respond("", .{
         .status = .see_other,
-        .keep_alive = !hasUnreadBody(request),
+        .keep_alive = keepAliveOverUnreadBody(request),
         .extra_headers = &.{
             .{ .name = "location", .value = location },
         },
@@ -217,7 +237,7 @@ pub fn redirect(request: *std.http.Server.Request, location: []const u8) !void {
 pub fn notFound(request: *std.http.Server.Request) !void {
     try request.respond("Not Found", .{
         .status = .not_found,
-        .keep_alive = !hasUnreadBody(request),
+        .keep_alive = keepAliveOverUnreadBody(request),
         .extra_headers = &.{
             .{ .name = "content-type", .value = "text/plain" },
         },
@@ -303,6 +323,10 @@ test "validateBodyFraming rejects a body on methods std.http never reads one for
 test "validateBodyFraming requires chunked once and last across Transfer-Encoding lines" {
     try std.testing.expect(!(try testFraming("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n")).ok);
     try std.testing.expect((try testFraming("POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n")).ok);
+}
+
+test "validateBodyFraming rejects a header hidden behind a bare LF" {
+    try std.testing.expect(!(try testFraming("GET / HTTP/1.1\r\nX: a\nContent-Length: 5\r\n\r\nhello")).ok);
 }
 
 test "validateBodyFraming rejects lenient Content-Length spellings" {
