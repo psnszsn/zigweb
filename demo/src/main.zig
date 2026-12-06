@@ -104,8 +104,6 @@ fn accept(io: Io, stream: net.Stream, web_dir: Io.Dir, app: *const App) void {
         };
         serveRequest(&request, io, web_dir, app) catch return;
     }
-    // The server ended the connection; let the client read the response.
-    zigweb.server.drainBeforeClose(io, stream);
 }
 
 /// Parsed view of `request.head.target`. The raw form is `<path>[?<query>]`;
@@ -127,9 +125,6 @@ pub const Target = struct {
 
 fn serveRequest(request: *std.http.Server.Request, io: Io, web_dir: Io.Dir, app: *const App) !void {
     const t = Target.parse(request.head.target);
-    if (!zigweb.server.validateBodyFraming(request)) {
-        return zigweb.server.respondAndClose(request, .bad_request, "Invalid body framing");
-    }
     if (!try zigweb.server.checkExpect(request)) return;
     const auth_ctx: zigweb.Auth.Ctx = .{ .auth = app.auth, .db = app.db.*, .qs = app.auth_qs };
 

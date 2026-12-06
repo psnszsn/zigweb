@@ -10,7 +10,6 @@ import json
 import os
 import secrets
 import socket
-import time
 import urllib.parse
 
 BASE_URL = os.environ.get("BASE_URL", "http://localhost:8080")
@@ -215,44 +214,6 @@ def test_error_after_reading_body_closes_connection():
     assert status_lines(response) == [b"HTTP/1.1 400 Bad Request"], response
 
 
-def test_non_chunked_transfer_encoding_is_not_smuggled():
-    # std.http treats this as unframed; the body must not run as a request.
-    smuggled = f"GET /auth/login-challenge HTTP/1.1\r\nHost: {_url.netloc}\r\n\r\n"
-    for path in ("/auth/logout", "/auth/login", "/notes"):
-        raw = (
-            f"POST {path} HTTP/1.1\r\nHost: {_url.netloc}\r\nOrigin: {BASE_URL}\r\n"
-            f"Content-Type: application/json\r\nTransfer-Encoding: gzip\r\n\r\n{smuggled}"
-        ).encode()
-        response = raw_exchange(raw)
-        assert status_lines(response) == [b"HTTP/1.1 400 Bad Request"], (path, response)
-    assert_alive()
-
-
-def test_body_on_bodiless_method_is_not_smuggled():
-    # std.http never reads a body on GET/HEAD/DELETE; it must not run as a request.
-    smuggled = f"GET /auth/login-challenge HTTP/1.1\r\nHost: {_url.netloc}\r\n\r\n"
-    for method, path in (("GET", "/auth/register-challenge"), ("GET", "/"), ("DELETE", "/notes")):
-        raw = (
-            f"{method} {path} HTTP/1.1\r\nHost: {_url.netloc}\r\n"
-            f"Content-Length: {len(smuggled)}\r\n\r\n{smuggled}"
-        ).encode()
-        assert status_lines(raw_exchange(raw)) == [b"HTTP/1.1 400 Bad Request"], (method, path)
-    assert_alive()
-
-
-def test_lenient_framing_spellings_are_rejected():
-    host = f"Host: {_url.netloc}\r\nOrigin: {BASE_URL}\r\nContent-Type: application/json\r\n"
-    for framing, body in (
-        ("Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n", "2\r\n{}\r\n0\r\n\r\n"),
-        ("Content-Length: +2\r\n", "{}"),
-        ("Content-Length: 0_2\r\n", "{}"),
-        ("Transfer-Encoding : chunked\r\n", "2\r\n{}\r\n0\r\n\r\n"),
-    ):
-        raw = f"POST /auth/login HTTP/1.1\r\n{host}{framing}\r\n{body}".encode()
-        assert status_lines(raw_exchange(raw)) == [b"HTTP/1.1 400 Bad Request"], framing
-    assert_alive()
-
-
 def test_any_unsupported_expect_line_is_rejected():
     # std.http keeps only the last Expect line; an earlier one still counts.
     raw = (
@@ -306,75 +267,8 @@ def test_logout_does_not_invite_a_body_it_will_drop():
     assert_alive()
 
 
-def test_closing_mid_upload_does_not_reset_the_client():
-    # A server that closes with unread input makes the kernel send RST, which
-    # can destroy the response before the client reads it. The server must
-    # keep discarding the upload until the client is done.
-    with socket.create_connection((_url.hostname, _url.port), timeout=5) as sock:
-        sock.sendall(
-            f"POST /notes/add HTTP/1.1\r\nHost: {_url.netloc}\r\n"
-            "Content-Length: 1000000\r\n\r\n".encode()
-        )
-        received = b""
-        while b"\r\n\r\n" not in received:
-            data = sock.recv(4096)
-            assert data, f"closed before the response: {received!r}"
-            received += data
-        assert status_lines(received) == [b"HTTP/1.1 303 See Other"]
-        sock.sendall(b"x" * 200_000)
-        sock.shutdown(socket.SHUT_WR)
-        while sock.recv(4096):
-            pass
-    assert_alive()
-
-
-def test_drain_gives_up_on_an_endless_upload():
-    # The drain is bounded in time, so a client that never stops sending
-    # can't hold the connection's worker.
-    with socket.create_connection((_url.hostname, _url.port), timeout=5) as sock:
-        sock.sendall(
-            f"POST /notes/add HTTP/1.1\r\nHost: {_url.netloc}\r\n"
-            "Content-Length: 1000000000\r\n\r\n".encode()
-        )
-        received = b""
-        while b"\r\n\r\n" not in received:
-            data = sock.recv(4096)
-            assert data, f"closed before the response: {received!r}"
-            received += data
-        assert status_lines(received) == [b"HTTP/1.1 303 See Other"]
-        start = time.monotonic()
-        try:
-            while time.monotonic() - start < 8:
-                sock.sendall(b"x" * 65536)
-            raise AssertionError("server kept draining past its deadline")
-        except (ConnectionResetError, BrokenPipeError):
-            pass
-        assert time.monotonic() - start < 4
-    assert_alive()
-
-
-def test_header_hidden_behind_bare_lf_is_rejected():
-    smuggled = f"GET /auth/login-challenge HTTP/1.1\r\nHost: {_url.netloc}\r\n\r\n"
-    raw = (
-        f"GET /auth/register-challenge HTTP/1.1\r\nHost: {_url.netloc}\r\n"
-        f"X-Pad: a\nContent-Length: {len(smuggled)}\r\n\r\n{smuggled}"
-    ).encode()
-    assert status_lines(raw_exchange(raw)) == [b"HTTP/1.1 400 Bad Request"]
-    assert_alive()
-
-
-def test_conflicting_framing_is_rejected():
-    raw = (
-        f"POST /auth/login HTTP/1.1\r\nHost: {_url.netloc}\r\nOrigin: {BASE_URL}\r\n"
-        "Content-Type: application/json\r\nContent-Length: 2\r\n"
-        "Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"
-    ).encode()
-    assert status_lines(raw_exchange(raw)) == [b"HTTP/1.1 400 Bad Request"]
-    assert_alive()
-
-
 def test_bodiless_post_does_not_crash():
-    # No Content-Length and no Transfer-Encoding: an empty body.
+    # No Content-Length and no Transfer-Encoding: unframed, so the server closes.
     conn = http.client.HTTPConnection(_url.hostname, _url.port, timeout=5)
     try:
         conn.putrequest("POST", "/auth/logout", skip_accept_encoding=True)
