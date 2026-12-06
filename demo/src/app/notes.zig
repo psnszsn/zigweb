@@ -7,18 +7,10 @@ pub const QueryParams = struct {
     page: usize = 1,
     size: usize = 10,
 
-    /// Pages are rendered into memory before they are sent, so the size
-    /// is capped to bound that buffer.
-    pub const max_size = 100;
-    pub const max_page = 1_000_000;
-
     pub fn from_query(query: []const u8, buf: []u8) QueryParams {
         var f = query_parse.parseQueryInto(QueryParams, query, buf);
         if (f.page == 0) f.page = 1;
         if (f.size == 0) f.size = 10;
-        f.size = @min(f.size, max_size);
-        // Keeps the row offset, (page - 1) * size, within an i64.
-        f.page = @min(f.page, max_page);
         return f;
     }
     fn filterValues(qp: *const QueryParams) [filters_spec.len]Table.FilterValue {
@@ -168,8 +160,7 @@ fn renderNotesCell(row: NotesQuery.Row, field: std.meta.FieldEnum(NotesQuery.Col
     }
 }
 
-/// Render only the swap-target region (`#notes-table`). Reads its rows
-/// from `slot` while writing, so render into memory, not to the client.
+/// Render only the swap-target region (`#notes-table`).
 pub fn renderTableRegion(h: Html, slot: *Pool.Slot, qp: QueryParams) !void {
     const credential = h.session orelse return;
     const offset: i64 = @intCast((qp.page - 1) * qp.size);
@@ -233,16 +224,14 @@ pub fn handle_request(
             if (std.mem.eql(u8, t.path, "/notes")) {
                 if (Table.isCsvExportRequest(t.query)) return handleExport(request, io, app, session);
                 if (zigweb.Table.isHxRequest(request)) return renderRegion(request, io, app, session, qp);
-                var out: std.Io.Writer.Allocating = .init(std.heap.smp_allocator);
-                defer out.deinit();
-                {
-                    const slot = try app.pool.acquire(io);
-                    defer app.pool.release(io, slot);
-                    var h: zigweb.Html = .{ .writer = &out.writer };
-                    try root.renderPageWith(PageArg, &h, page, .{ .qp = qp, .slot = slot }, session, io, app);
-                    h.assertBalanced();
-                }
-                return zigweb.server.respondBuffered(request, out.written(), zigweb.server.html_page_headers);
+                const slot = try app.pool.acquire(io);
+                defer app.pool.release(io, slot);
+                var resp: zigweb.server.Response = .{};
+                try resp.init(request, .{ .respond_options = zigweb.server.html_page_headers });
+                var h = resp.html();
+                try root.renderPageWith(PageArg, &h, page, .{ .qp = qp, .slot = slot }, session, io, app);
+                h.assertBalanced();
+                return resp.end();
             }
             if (std.mem.startsWith(u8, t.path, "/notes/add-pill/")) {
                 const key = t.path["/notes/add-pill/".len..];
@@ -284,78 +273,53 @@ fn renderRegion(
     session: i64,
     qp: QueryParams,
 ) !void {
-    var out: std.Io.Writer.Allocating = .init(std.heap.smp_allocator);
-    defer out.deinit();
-    {
-        const slot = try app.pool.acquire(io);
-        defer app.pool.release(io, slot);
-        var inner: zigweb.Html = .{ .writer = &out.writer };
-        const h: Html = .{ .inner = &inner, .app = app, .io = io, .session = session };
-        try renderTableRegion(h, slot, qp);
-        inner.assertBalanced();
-    }
-    return zigweb.server.respondBuffered(request, out.written(), zigweb.server.html_partial_headers);
+    const slot = try app.pool.acquire(io);
+    defer app.pool.release(io, slot);
+    var resp: zigweb.server.Response = .{};
+    try resp.init(request, .{ .respond_options = zigweb.server.html_partial_headers });
+    var inner = resp.html();
+    const h: Html = .{ .inner = &inner, .app = app, .io = io, .session = session };
+    try renderTableRegion(h, slot, qp);
+    inner.assertBalanced();
+    try resp.end();
 }
 
-/// The export is rendered into memory before it is sent (so no pool slot
-/// waits on the client), which bounds it to this many notes.
-const max_export_rows = 1_000;
-
 fn handleExport(request: *std.http.Server.Request, io: std.Io, app: *const App, session: i64) !void {
-    var out: std.Io.Writer.Allocating = .init(std.heap.smp_allocator);
-    defer out.deinit();
-    const too_many = blk: {
-        const slot = try app.pool.acquire(io);
-        defer app.pool.release(io, slot);
-        // One snapshot for the count and the rows, so a note added in
-        // between can't push the export past the limit unnoticed.
-        var snapshot = try slot.db.beginRead();
-        defer snapshot.end();
-        const count_row = slot.qs.app.notes_count_filtered.run(@src(), slot.db, .{
-            .credential = session,
-            .status = null,
-            .category = null,
-            .q = null,
-            .created_from = null,
-            .created_to = null,
-        }) orelse break :blk false;
-        const total = count_row.get(.total);
-        count_row.deinit();
-        if (total > max_export_rows) break :blk true;
+    const slot = try app.pool.acquire(io);
+    defer app.pool.release(io, slot);
+    var rows = slot.qs.app.notes_list_filtered.run(@src(), slot.db, .{
+        .credential = session,
+        .status = null,
+        .category = null,
+        .q = null,
+        .created_from = null,
+        .created_to = null,
+        .limit = -1,
+        .offset = 0,
+    });
+    defer rows.deinit();
 
-        var rows = slot.qs.app.notes_list_filtered.run(@src(), slot.db, .{
-            .credential = session,
-            .status = null,
-            .category = null,
-            .q = null,
-            .created_from = null,
-            .created_to = null,
-            .limit = max_export_rows,
-            .offset = 0,
-        });
-        defer rows.deinit();
+    const table = Table.forRows(NotesQuery, renderNotesCell, null, notesValueCell, &rows, .{
+        .base_path = "/notes",
+        .table_id = "notes-table",
+        .filters_spec = filters_spec,
+        .filter_values = &.{},
+        .page = 1,
+        .size = 1,
+        .columns = notes_columns,
+    });
 
-        const table = Table.forRows(NotesQuery, renderNotesCell, null, notesValueCell, &rows, .{
-            .base_path = "/notes",
-            .table_id = "notes-table",
-            .filters_spec = filters_spec,
-            .filter_values = &.{},
-            .page = 1,
-            .size = 1,
-            .columns = notes_columns,
-        });
-        try table.writeCsv(&out.writer);
-        break :blk false;
-    };
-    if (too_many) {
-        return zigweb.server.respondAndClose(request, .unprocessable_entity, std.fmt.comptimePrint("Export is limited to {d} notes", .{max_export_rows}));
-    }
-    return zigweb.server.respondBuffered(request, out.written(), .{
-        .extra_headers = &.{
-            .{ .name = "content-type", .value = "text/csv; charset=utf-8" },
-            .{ .name = "content-disposition", .value = "attachment; filename=\"notes.csv\"" },
+    var write_buf: [4096]u8 = undefined;
+    var body_writer = try request.respondStreaming(&write_buf, .{
+        .respond_options = .{
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = "text/csv; charset=utf-8" },
+                .{ .name = "content-disposition", .value = "attachment; filename=\"notes.csv\"" },
+            },
         },
     });
+    try table.writeCsv(&body_writer.writer);
+    try body_writer.end();
 }
 
 fn handleAdd(request: *std.http.Server.Request, io: std.Io, app: *const App, session: i64) !void {
