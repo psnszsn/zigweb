@@ -16,7 +16,7 @@ const log = std.log.scoped(.db);
 /// The zqlite connection, for SQL that no query enum declares.
 raw: zqlite.Conn,
 lib: std.EnumArray(Query, *c.sqlite3_stmt),
-/// Indexed by the app enum's tag.
+/// In the order the app enum declares its tags.
 app: []*c.sqlite3_stmt,
 /// Identifies the app's query enum, which `run` checks in safe builds.
 app_query: *const anyopaque,
@@ -27,8 +27,7 @@ app_query_name: []const u8,
 /// only on success.
 pub fn init(raw: zqlite.Conn, comptime Q: type, gpa: std.mem.Allocator) !Conn {
     comptime checkQueryEnum(Q);
-    const Indexer = std.enums.EnumIndexer(Q);
-    const app = try gpa.alloc(*c.sqlite3_stmt, Indexer.count);
+    const app = try gpa.alloc(*c.sqlite3_stmt, comptime std.enums.values(Q).len);
     errdefer gpa.free(app);
 
     var conn: Conn = .{
@@ -42,14 +41,15 @@ pub fn init(raw: zqlite.Conn, comptime Q: type, gpa: std.mem.Allocator) !Conn {
     var app_done: usize = 0;
     errdefer {
         for (std.enums.values(Query)[0..lib_done]) |q| _ = c.sqlite3_finalize(conn.lib.get(q));
-        for (std.enums.values(Q)[0..app_done]) |q| _ = c.sqlite3_finalize(app[Indexer.indexOf(q)]);
+        for (app[0..app_done]) |stmt| _ = c.sqlite3_finalize(stmt);
     }
     inline for (comptime std.enums.values(Query)) |q| {
         conn.lib.set(q, try conn.prepare(Query, q));
         lib_done += 1;
     }
-    inline for (comptime std.enums.values(Q)) |q| {
-        app[comptime Indexer.indexOf(q)] = try conn.prepare(Q, q);
+    inline for (comptime std.enums.values(Q), 0..) |q, i| {
+        comptime std.debug.assert(appIndex(Q, q) == i);
+        app[i] = try conn.prepare(Q, q);
         app_done += 1;
     }
     return conn;
@@ -172,7 +172,7 @@ fn queryName(comptime Q: type, comptime q: Q) []const u8 {
 fn checkQueryEnum(comptime Q: type) void {
     if (Q == Query) @compileError("zigweb.Query is always prepared; pass the app's own query enum");
     if (@typeInfo(Q) != .@"enum") @compileError(@typeName(Q) ++ " is not a query enum");
-    // A non-exhaustive enum's indexer counts every value of its tag type.
+    // A value outside the named tags would have no statement.
     if (@typeInfo(Q).@"enum".mode == .nonexhaustive) @compileError(@typeName(Q) ++ " must be exhaustive");
     if (std.enums.values(Q).len > 0 and !@hasDecl(Q, "spec"))
         @compileError(@typeName(Q) ++ " needs `pub fn spec(comptime q: " ++ @typeName(Q) ++ ") database.Spec`");
@@ -184,6 +184,7 @@ fn prepare(conn: *Conn, comptime Q: type, comptime q: Q) !*c.sqlite3_stmt {
     const name = comptime queryName(Q, q);
     comptime {
         // SQLite stops reading at a NUL, so whatever follows it would go unchecked.
+        @setEvalBranchQuota(1000 + 2 * Q.spec(q).sql.len);
         if (std.mem.indexOfScalar(u8, Q.spec(q).sql, 0) != null) @compileError(name ++ ": SQL contains a NUL byte");
     }
     var stmt: ?*c.sqlite3_stmt = null;
@@ -205,18 +206,30 @@ fn prepare(conn: *Conn, comptime Q: type, comptime q: Q) !*c.sqlite3_stmt {
 }
 
 /// Whether `sql` holds only whitespace, `;` and comments, which SQLite may
-/// leave after a statement without there being a second one.
+/// leave after a statement without there being a second one. Follows
+/// SQLite's tokenizer, so anything it would read as a token is not trivia.
 fn onlyTrivia(sql: []const u8) bool {
     var i: usize = 0;
     while (i < sql.len) {
-        if (std.ascii.isWhitespace(sql[i]) or sql[i] == ';') {
-            i += 1;
-        } else if (std.mem.startsWith(u8, sql[i..], "--")) {
-            i = std.mem.indexOfScalarPos(u8, sql, i, '\n') orelse return true;
-        } else if (std.mem.startsWith(u8, sql[i..], "/*")) {
-            // SQLite ends an unterminated comment at the end of the input.
-            i = (std.mem.indexOfPos(u8, sql, i + 2, "*/") orelse return true) + 2;
-        } else return false;
+        switch (sql[i]) {
+            ' ', '\t', '\n', '\x0c', '\r', ';' => i += 1,
+            // A UTF-8 byte order mark reads as a space.
+            0xEF => {
+                if (!std.mem.startsWith(u8, sql[i..], "\xEF\xBB\xBF")) return false;
+                i += 3;
+            },
+            '-' => {
+                if (i + 1 >= sql.len or sql[i + 1] != '-') return false;
+                i = std.mem.indexOfScalarPos(u8, sql, i, '\n') orelse return true;
+            },
+            '/' => {
+                // A bare `/*` at the end is the `/` operator, not a comment.
+                if (i + 2 >= sql.len or sql[i + 1] != '*') return false;
+                // An unterminated comment ends at the end of the input.
+                i = (std.mem.indexOfPos(u8, sql, i + 2, "*/") orelse return true) + 2;
+            },
+            else => return false,
+        }
     }
     return true;
 }
@@ -224,9 +237,16 @@ fn onlyTrivia(sql: []const u8) bool {
 test onlyTrivia {
     try std.testing.expect(onlyTrivia(""));
     try std.testing.expect(onlyTrivia(" ;\n;; -- done\n/* note */ /* open"));
+    try std.testing.expect(onlyTrivia("\xEF\xBB\xBF -- c"));
+    try std.testing.expect(onlyTrivia("/* x"));
     try std.testing.expect(!onlyTrivia("; SELECT 2"));
     try std.testing.expect(!onlyTrivia("-- c\nPRAGMA soft_heap_limit=1"));
     try std.testing.expect(!onlyTrivia("/* c */x"));
+    try std.testing.expect(!onlyTrivia("/*"));
+    try std.testing.expect(!onlyTrivia("-"));
+    try std.testing.expect(onlyTrivia("; \xEF\xBB\xBF"));
+    try std.testing.expect(!onlyTrivia("\x0b"));
+    try std.testing.expect(!onlyTrivia("\xEF\xBB"));
 }
 
 /// An error, except under `zig test`: its runner fails any test that logs
@@ -240,7 +260,16 @@ fn statement(conn: *Conn, comptime Q: type, comptime q: Q) *c.sqlite3_stmt {
     if (std.debug.runtime_safety and conn.app_query != typeToken(Q)) {
         std.debug.panic("{s} run on a pool prepared for {s}", .{ @typeName(Q), conn.app_query_name });
     }
-    return conn.app[comptime std.enums.EnumIndexer(Q).indexOf(q)];
+    return conn.app[comptime appIndex(Q, q)];
+}
+
+/// `q`'s position among `Q`'s tags as declared, which is where `init`
+/// puts its statement. Not `EnumIndexer`: it overflows on some tag values.
+fn appIndex(comptime Q: type, comptime q: Q) usize {
+    const tags = std.enums.values(Q);
+    @setEvalBranchQuota(1000 + 2 * tags.len);
+    for (tags, 0..) |tag, i| if (tag == q) return i;
+    unreachable;
 }
 
 fn bind(comptime s: Spec, comptime name: []const u8, conn: *Conn, stmt: zqlite.Stmt, args: s.args) void {

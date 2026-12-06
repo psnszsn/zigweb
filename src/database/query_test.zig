@@ -34,6 +34,14 @@ const BindingTables = struct {
         \\);
         ,
     };
+    pub const fk_child: zigweb.tables.Table = .{
+        .schema =
+        \\CREATE TABLE IF NOT EXISTS fk_child (
+        \\  id INTEGER PRIMARY KEY,
+        \\  parent INTEGER REFERENCES binding_test (id) DEFERRABLE INITIALLY DEFERRED
+        \\);
+        ,
+    };
 };
 
 const binding_cols = struct {
@@ -50,6 +58,7 @@ const BindingQuery = enum {
     insert_named,
     insert_returning,
     insert_returning_many,
+    insert_orphans,
     select_row,
     select_named_row,
 
@@ -80,6 +89,11 @@ const BindingQuery = enum {
             },
             .insert_returning_many => .{
                 .sql = "INSERT INTO binding_test (flavor, flags) VALUES (1, 0), (2, 0) RETURNING id",
+                .kind = .returning,
+                .cols = struct { id: i64 },
+            },
+            .insert_orphans => .{
+                .sql = "INSERT INTO fk_child (parent) VALUES (100), (101) RETURNING id",
                 .kind = .returning,
                 .cols = struct { id: i64 },
             },
@@ -324,6 +338,20 @@ test "returning reads its one row into cols and leaves the statement reset" {
     try t.expectEqual(@as(i64, 3), countRows(conn));
 }
 
+test "returning reports an error SQLite raises when the statement finishes" {
+    const pool = try openTestPool();
+    defer pool.deinit();
+    const conn = try pool.acquire(t.io);
+    defer pool.release(t.io, conn);
+
+    // Outside a transaction the deferred foreign key is checked as the
+    // statement commits, after both rows; that error wins over MultipleRows.
+    try t.expectError(error.ConstraintForeignKey, BindingQuery.run(.insert_orphans, conn, .{}));
+    const row = (try conn.raw.row("SELECT count(*) FROM fk_child", .{})).?;
+    defer row.deinit();
+    try t.expectEqual(@as(i64, 0), row.int(0));
+}
+
 const PoolTables = struct {
     pub const users = zigweb.tables.users;
     pub const credentials = zigweb.tables.credentials;
@@ -418,6 +446,47 @@ const BadQuery = enum(u8) {
         };
     }
 };
+
+const long_comment: [3000]u8 = @splat('x');
+
+/// Tag values `EnumIndexer` can't index, and SQL long enough to need a
+/// raised comptime branch quota.
+const SignedQuery = enum(i2) {
+    a = -2,
+    b = -1,
+    c = 0,
+    d = 1,
+
+    pub fn spec(comptime q: SignedQuery) database.Spec {
+        return .{
+            .sql = switch (q) {
+                .a => "SELECT -2 AS n",
+                .b => "SELECT -1 AS n",
+                .c => "SELECT 0 AS n",
+                .d => "SELECT 1 AS n /* " ++ long_comment ++ " */",
+            },
+            .kind = .row,
+            .cols = struct { n: i64 },
+        };
+    }
+
+    pub fn run(comptime q: SignedQuery, conn: *database.Conn, args: database.Args(spec(q))) database.Result(spec(q)) {
+        return conn.run(SignedQuery, q, args);
+    }
+};
+
+test "each tag runs its own statement whatever its value" {
+    const pool = try database.Pool.init(PoolTables, SignedQuery, .{ .size = 1, .path = ":memory:", .gpa = t.allocator });
+    defer pool.deinit();
+    const conn = try pool.acquire(t.io);
+    defer pool.release(t.io, conn);
+
+    inline for (comptime std.enums.values(SignedQuery)) |q| {
+        const row = SignedQuery.run(q, conn, .{}).?;
+        defer row.deinit();
+        try t.expectEqual(@as(i64, @backingInt(q)), row.get(.n));
+    }
+}
 
 const MultiQuery = enum {
     two,
