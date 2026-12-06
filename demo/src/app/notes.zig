@@ -7,10 +7,15 @@ pub const QueryParams = struct {
     page: usize = 1,
     size: usize = 10,
 
+    /// Pages are rendered into memory before they are sent, so the size
+    /// is capped to bound that buffer.
+    pub const max_size = 100;
+
     pub fn from_query(query: []const u8, buf: []u8) QueryParams {
         var f = query_parse.parseQueryInto(QueryParams, query, buf);
         if (f.page == 0) f.page = 1;
         if (f.size == 0) f.size = 10;
+        f.size = @min(f.size, max_size);
         return f;
     }
     fn filterValues(qp: *const QueryParams) [filters_spec.len]Table.FilterValue {
@@ -289,12 +294,28 @@ fn renderRegion(
     return zigweb.server.respondBuffered(request, out.written(), zigweb.server.html_partial_headers);
 }
 
+/// The export is rendered into memory before it is sent (so no pool slot
+/// waits on the client), which bounds it to this many notes.
+const max_export_rows = 10_000;
+
 fn handleExport(request: *std.http.Server.Request, io: std.Io, app: *const App, session: i64) !void {
     var out: std.Io.Writer.Allocating = .init(std.heap.smp_allocator);
     defer out.deinit();
-    {
+    const too_many = blk: {
         const slot = try app.pool.acquire(io);
         defer app.pool.release(io, slot);
+        const count_row = slot.qs.app.notes_count_filtered.run(@src(), slot.db, .{
+            .credential = session,
+            .status = null,
+            .category = null,
+            .q = null,
+            .created_from = null,
+            .created_to = null,
+        }) orelse break :blk false;
+        const total = count_row.get(.total);
+        count_row.deinit();
+        if (total > max_export_rows) break :blk true;
+
         var rows = slot.qs.app.notes_list_filtered.run(@src(), slot.db, .{
             .credential = session,
             .status = null,
@@ -317,6 +338,10 @@ fn handleExport(request: *std.http.Server.Request, io: std.Io, app: *const App, 
             .columns = notes_columns,
         });
         try table.writeCsv(&out.writer);
+        break :blk false;
+    };
+    if (too_many) {
+        return zigweb.server.respondAndClose(request, .unprocessable_entity, std.fmt.comptimePrint("Export is limited to {d} notes", .{max_export_rows}));
     }
     return zigweb.server.respondBuffered(request, out.written(), .{
         .extra_headers = &.{
