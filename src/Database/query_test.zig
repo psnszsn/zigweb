@@ -317,24 +317,23 @@ test "pool hands each holder its own migrated connection and statements" {
     const pool = try Pool.init(.{ .size = 2, .path = path, .gpa = t.allocator });
     defer pool.deinit();
 
-    const a = try pool.acquire(t.io);
-    const b = try pool.acquire(t.io);
-    try t.expect(a != b);
-    try t.expect(a.db.conn.conn != b.db.conn.conn);
-    for ([_]*Pool.Slot{ a, b }) |slot| {
-        try t.expect(zqlite.c.sqlite3_db_handle(slot.qs.items.insert.stmt) == slot.db.conn.conn);
+    {
+        const a = try pool.acquire(t.io);
+        defer pool.release(t.io, a);
+        const b = try pool.acquire(t.io);
+        defer pool.release(t.io, b);
+        try t.expect(a != b);
+        try t.expect(a.db.conn.conn != b.db.conn.conn);
+        for ([_]*Pool.Slot{ a, b }) |slot| {
+            try t.expect(zqlite.c.sqlite3_db_handle(slot.qs.items.insert.stmt) == slot.db.conn.conn);
+        }
+
+        // Separate connections to one database: a commit on one is seen by the other.
+        try a.qs.items.insert.run(@src(), a.db, .{1});
+        const row = b.qs.items.count.run(@src(), b.db, .{}).?;
+        defer row.deinit();
+        try t.expectEqual(@as(i64, 1), row.get(.n));
     }
-
-    // Separate connections to one database: a commit on one is seen by the other.
-    try a.qs.items.insert.run(@src(), a.db, .{1});
-    const row = b.qs.items.count.run(@src(), b.db, .{}).?;
-    const n = row.get(.n);
-    // Closed before release: a slot must go back with no cursor open.
-    row.deinit();
-    try t.expectEqual(@as(i64, 1), n);
-
-    pool.release(t.io, a);
-    pool.release(t.io, b);
 
     // Released slots come back with their own statements.
     const c = try pool.acquire(t.io);
@@ -348,7 +347,28 @@ test "pool rejects configurations that can't share one database" {
     try t.expectError(error.InvalidPoolSize, Pool.init(.{ .size = 0, .path = "unused.db", .gpa = t.allocator }));
     try t.expectError(error.PrivateDatabase, Pool.init(.{ .size = 2, .path = ":memory:", .gpa = t.allocator }));
     try t.expectError(error.PrivateDatabase, Pool.init(.{ .size = 2, .path = "", .gpa = t.allocator }));
+    try t.expectError(error.PrivateDatabase, Pool.init(.{ .size = 2, .path = ":memory:\x00x", .gpa = t.allocator }));
 
     const single = try Pool.init(.{ .size = 1, .path = ":memory:", .gpa = t.allocator });
     single.deinit();
+}
+
+test "pool acquire waiting on a full pool can be canceled" {
+    const Pool = Database.Pool(PoolTables, struct { items: PoolQueries });
+    const pool = try Pool.init(.{ .size = 1, .path = ":memory:", .gpa = t.allocator });
+    defer pool.deinit();
+
+    const held = try pool.acquire(t.io);
+    var waiter = t.io.concurrent(Pool.acquire, .{ pool, t.io }) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => {
+            pool.release(t.io, held);
+            return error.SkipZigTest;
+        },
+    };
+    try t.expectError(error.Canceled, waiter.cancel(t.io));
+    pool.release(t.io, held);
+
+    // The canceled waiter took nothing: the slot is still there.
+    const again = try pool.acquire(t.io);
+    pool.release(t.io, again);
 }
