@@ -3,24 +3,21 @@ const Io = std.Io;
 const net = Io.net;
 const zigweb = @import("zigweb");
 const Html = zigweb.Html;
-const Database = zigweb.Database;
+const database = zigweb.database;
 const root = @import("app/root.zig");
 const home = @import("app/home.zig");
 const notes = @import("app/notes.zig");
 const tables = @import("tables.zig");
-const Queries = @import("Queries.zig");
+const Q = @import("queries.zig").Query;
 
 const log = std.log.scoped(.server);
 
-const Statements = struct { app: Queries, auth: zigweb.Auth.Queries };
-pub const Pool = Database.Pool(tables, Statements);
-
-/// Shared by every connection. Handlers take a pool slot only around their
+/// Shared by every connection. Handlers take a pool connection only around their
 /// database work, never while reading a body or writing a response, so a
 /// slow client doesn't hold one.
 pub const App = struct {
     auth: *zigweb.Auth,
-    pool: *Pool,
+    pool: *database.Pool,
     etag: *const [18]u8,
 };
 
@@ -29,7 +26,7 @@ pub fn main(init: std.process.Init) !void {
 
     // At most this many requests run database work at once; others wait
     // for a connection to be released.
-    const pool = try Pool.init(.{ .size = 8, .path = "demo.db", .gpa = init.gpa });
+    const pool = try database.Pool.init(tables, Q, .{ .size = 8, .path = "demo.db", .gpa = init.gpa });
     defer pool.deinit();
 
     const is_debug = @import("builtin").mode == .debug;
@@ -41,12 +38,12 @@ pub fn main(init: std.process.Init) !void {
         .rp_id = if (is_debug) "localhost" else "demo.example.com",
         .debug_bypass = bypass_login,
         .secure_cookie = !is_debug,
-    }, io);
+    }, pool, io);
 
     if (bypass_login) {
-        const slot = try pool.acquire(io);
-        defer pool.release(io, slot);
-        slot.db.conn.exec("INSERT OR IGNORE INTO auth_users (id, handle) VALUES (1, zeroblob(64))", .{}) catch {};
+        const conn = try pool.acquire(io);
+        defer pool.release(io, conn);
+        conn.exec("INSERT OR IGNORE INTO auth_users (id, handle) VALUES (1, zeroblob(64))") catch {};
     }
 
     var etag = zigweb.server.generateEtag(io);
@@ -138,25 +135,25 @@ fn serveRequest(request: *std.http.Server.Request, io: Io, web_dir: Io.Dir, app:
 }
 
 fn route(request: *std.http.Server.Request, io: Io, t: Target, app: *const App) !void {
-    const auth_ctx: zigweb.Auth.Ctx(Pool, .auth) = .{ .auth = app.auth, .pool = app.pool };
+    const auth = app.auth;
 
     // ── Public routes ────────────────────────────────────────────────
     switch (request.head.method) {
         .GET => {
-            if (std.mem.eql(u8, t.path, "/auth/register-challenge")) return auth_ctx.handleRegisterChallenge(request, io);
-            if (std.mem.eql(u8, t.path, "/auth/login-challenge")) return auth_ctx.handleLoginChallenge(request, io);
-            if (std.mem.eql(u8, t.path, "/")) return servePage(request, home.home, try auth_ctx.getSession(request, io), io, app);
+            if (std.mem.eql(u8, t.path, "/auth/register-challenge")) return auth.handleRegisterChallenge(request, io);
+            if (std.mem.eql(u8, t.path, "/auth/login-challenge")) return auth.handleLoginChallenge(request, io);
+            if (std.mem.eql(u8, t.path, "/")) return servePage(request, home.home, try auth.getSession(request, io), io, app);
         },
         .POST => {
-            if (std.mem.eql(u8, t.path, "/auth/register")) return auth_ctx.handleRegister(request, io);
-            if (std.mem.eql(u8, t.path, "/auth/login")) return auth_ctx.handleLogin(request, io);
-            if (std.mem.eql(u8, t.path, "/auth/logout")) return auth_ctx.handleLogout(request, io);
+            if (std.mem.eql(u8, t.path, "/auth/register")) return auth.handleRegister(request, io);
+            if (std.mem.eql(u8, t.path, "/auth/login")) return auth.handleLogin(request, io);
+            if (std.mem.eql(u8, t.path, "/auth/logout")) return auth.handleLogout(request, io);
         },
         else => {},
     }
 
     // ── Auth gate ────────────────────────────────────────────────────
-    const session = try auth_ctx.getSession(request, io) orelse {
+    const session = try auth.getSession(request, io) orelse {
         return zigweb.server.redirect(request, "/");
     };
 

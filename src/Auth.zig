@@ -7,7 +7,8 @@ const EcdsaP256Sha256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const base64url = std.base64.url_safe_no_pad;
-const Database = @import("Database.zig");
+const database = @import("database.zig");
+const Query = @import("queries.zig").Query;
 const server = @import("server.zig");
 
 const log = std.log.scoped(.auth);
@@ -63,55 +64,13 @@ config: Config,
 /// ceremonies in flight, and both requests of a ceremony must reach the same
 /// `Auth`.
 challenge_key: [HmacSha256.key_length]u8,
+/// Handlers take a connection only around their statements, never while
+/// reading the request body or writing the response, so a slow client
+/// doesn't hold one.
+pool: *database.Pool,
 
-pub const Queries = struct {
-    insert_user: Database.Query(
-        "INSERT INTO auth_users (handle) VALUES (?)",
-        .{ .kind = .exec, .args = struct { zqlite.Blob } },
-    ),
-    select_user_by_handle: Database.Query(
-        "SELECT id FROM auth_users WHERE handle = ?",
-        .{ .kind = .row, .cols = struct { id: i64 }, .args = struct { zqlite.Blob } },
-    ),
-    select_user_handle: Database.Query(
-        // A handle stored as anything but a blob would not match itself
-        // when bound back as one, so it reads as missing (corrupt).
-        "SELECT handle FROM auth_users WHERE id = ? AND typeof(handle) = 'blob'",
-        .{ .kind = .row, .cols = struct { handle: []const u8 }, .args = struct { i64 } },
-    ),
-    insert_credential: Database.Query(
-        "INSERT INTO auth_credentials (user, cred_id, public_key) VALUES (?, ?, ?)",
-        .{ .kind = .exec, .args = struct { i64, zqlite.Blob, zqlite.Blob } },
-    ),
-    select_credential: Database.Query(
-        "SELECT user, public_key FROM auth_credentials WHERE cred_id = ?",
-        .{ .kind = .row, .cols = struct { user: i64, public_key: []const u8 }, .args = struct { zqlite.Blob } },
-    ),
-    insert_session: Database.Query(
-        "INSERT INTO auth_user_sessions (token_hash, user, created, last_seen) VALUES (:hash, :user, :now, :now)",
-        .{ .kind = .exec, .args = struct { hash: zqlite.Blob, user: i64, now: i64 } },
-    ),
-    delete_session: Database.Query(
-        "DELETE FROM auth_user_sessions WHERE token_hash = ?",
-        .{ .kind = .exec, .args = struct { zqlite.Blob } },
-    ),
-    select_session: Database.Query(
-        "SELECT user, created, last_seen FROM auth_user_sessions WHERE token_hash = ?",
-        .{ .kind = .row, .cols = struct { user: i64, created: i64, last_seen: i64 }, .args = struct { zqlite.Blob } },
-    ),
-    /// The `last_seen` guard keeps a concurrent request that read the same
-    /// row from writing a second time, or moving `last_seen` back.
-    touch_session: Database.Query(
-        "UPDATE auth_user_sessions SET last_seen = :now WHERE token_hash = :hash AND last_seen <= :touch_cutoff",
-        .{ .kind = .exec, .args = struct { now: i64, hash: zqlite.Blob, touch_cutoff: i64 } },
-    ),
-    delete_expired_sessions: Database.Query(
-        "DELETE FROM auth_user_sessions WHERE last_seen <= :idle_cutoff OR created <= :age_cutoff",
-        .{ .kind = .exec, .args = struct { idle_cutoff: i64, age_cutoff: i64 } },
-    ),
-};
 
-pub fn init(auth: *Auth, cfg: Config, io: Io) InitError!void {
+pub fn init(auth: *Auth, cfg: Config, pool: *database.Pool, io: Io) InitError!void {
     if (cfg.cookie_domain) |d| if (!validCookieDomain(d)) return error.InvalidCookieDomain;
     // Within a day `last_seen` may not move, so a shorter idle timeout would
     // expire sessions in use. Max-Age is a u32. Compared in whole seconds,
@@ -122,553 +81,530 @@ pub fn init(auth: *Auth, cfg: Config, io: Io) InitError!void {
     if (idle <= last_seen_interval_s or idle > age or age > std.math.maxInt(u32)) return error.InvalidSessionLifetime;
     var key: [HmacSha256.key_length]u8 = undefined;
     try io.randomSecure(&key);
-    auth.* = .{ .config = cfg, .challenge_key = key };
+    auth.* = .{ .config = cfg, .challenge_key = key, .pool = pool };
 }
 
-/// Per-request context: the `Auth` instance and the app's database pool.
-/// `field` names the pool's statements field that holds `Auth.Queries`.
-/// Handlers take a slot only around their statements, never while reading
-/// the request body or writing the response, so a slow client doesn't hold
-/// a connection.
-pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Pool.Slot, "qs"))) type {
-    return struct {
-        const Self = @This();
+/// Creation options for a new passkey. A signed-in user's passkey
+/// joins their account; anyone else's creates a new user, if
+/// registration is open.
+pub fn handleRegisterChallenge(auth: *Auth, request: *std.http.Server.Request, io: Io) !void {
+    if (!try server.checkExpect(request)) return;
+    const token = parseSessionToken(request);
+    // `?add` asks for the signed-in user's account only, so a page
+    // whose session ended elsewhere doesn't create a new account.
+    const add = hasQueryFlag(request.head.target, "add");
 
-        auth: *Auth,
-        pool: *Pool,
-
-        fn queries(slot: *Pool.Slot) *const Queries {
-            return &@field(slot.qs, @tagName(field));
-        }
-
-        /// Creation options for a new passkey. A signed-in user's passkey
-        /// joins their account; anyone else's creates a new user, if
-        /// registration is open.
-        pub fn handleRegisterChallenge(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
-            const auth = ctx.auth;
-            if (!try server.checkExpect(request)) return;
-            const token = parseSessionToken(request);
-            // `?add` asks for the signed-in user's account only, so a page
-            // whose session ended elsewhere doesn't create a new account.
-            const add = hasQueryFlag(request.head.target, "add");
-
-            const Account = union(enum) { new, existing: UserHandle, corrupt };
-            const account: Account = blk: {
-                if (token == null and !auth.config.debug_bypass) break :blk .new;
-                const slot = try ctx.pool.acquire(io);
-                defer ctx.pool.release(io, slot);
-                const now = Io.Timestamp.now(io, .real).toSeconds();
-                const user = auth.sessionUser(queries(slot), slot.db, token, now, true) orelse break :blk .new;
-                const row = queries(slot).select_user_handle.run(@src(), slot.db, .{user}) orelse break :blk .corrupt;
-                defer row.deinit();
-                const handle = row.blobNoDupe(.handle);
-                if (handle.len != user_handle_len) break :blk .corrupt;
-                break :blk .{ .existing = handle[0..user_handle_len].* };
-            };
-            var handle: UserHandle = undefined;
-            switch (account) {
-                .existing => |h| handle = h,
-                .corrupt => return fail(request, .internal_server_error, "Corrupted user"),
-                .new => {
-                    if (add) return fail(request, .unauthorized, "Not signed in");
-                    if (!auth.config.allow_registration) return fail(request, .forbidden, "Registration closed");
-                    io.randomSecure(&handle) catch |err| switch (err) {
-                        error.Canceled => return error.Canceled,
-                        error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
-                    };
-                },
-            }
-
-            var cookie_buf: [challenge_cookie_buf_len]u8 = undefined;
-            const issued = try auth.issueChallenge(request, io, .create, handle, &cookie_buf) orelse return;
-
-            var challenge_b64_buf: [64]u8 = undefined;
-            const challenge_b64 = base64url.Encoder.encode(&challenge_b64_buf, &issued.challenge);
-            var handle_b64_buf: [base64url.Encoder.calcSize(user_handle_len)]u8 = undefined;
-            const handle_b64 = base64url.Encoder.encode(&handle_b64_buf, &handle);
-
-            var write_buf: [4096]u8 = undefined;
-            var body_writer = try request.respondStreaming(&write_buf, .{
-                .respond_options = .{
-                    .keep_alive = server.keepAliveOverUnreadBody(request),
-                    .extra_headers = &.{
-                        .{ .name = "content-type", .value = "application/json" },
-                        // Each response is a fresh challenge and its cookie.
-                        .{ .name = "cache-control", .value = "no-store" },
-                        .{ .name = "set-cookie", .value = issued.cookie },
-                    },
-                },
-            });
-
-            try body_writer.writer.print(
-                \\{{"challenge":"{s}","rp":{{"name":{f},"id":{f}}},"pubKeyCredParams":[{{"type":"public-key","alg":-7}}],"authenticatorSelection":{{"userVerification":"preferred","residentKey":"preferred"}},"attestation":"none","user":{{"id":"{s}","name":"user","displayName":"User"}}}}
-            , .{ challenge_b64, std.json.fmt(auth.config.app_name, .{}), std.json.fmt(auth.config.rp_id, .{}), handle_b64 });
-            try body_writer.end();
-        }
-
-        /// Stores a new passkey for the user its challenge named: the
-        /// signed-in user, or a new one if registration is open.
-        pub fn handleRegister(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
-            const auth = ctx.auth;
-            // `readJsonPost` checks again; this one makes a bad Expect a 417
-            // even when registration is closed, as on the challenge GET.
-            if (!try server.checkExpect(request)) return;
-            // Read before the body, which invalidates header strings.
-            const challenge_state = readChallengeState(request, .create);
-            const token = parseSessionToken(request);
-            // With registration closed, refuse anyone not signed in before
-            // reading the body. The transaction below checks again.
-            if (!auth.config.allow_registration) {
-                const signed_in = blk: {
-                    if (token == null and !auth.config.debug_bypass) break :blk false;
-                    const slot = try ctx.pool.acquire(io);
-                    defer ctx.pool.release(io, slot);
-                    const now = Io.Timestamp.now(io, .real).toSeconds();
-                    break :blk auth.sessionUser(queries(slot), slot.db, token, now, true) != null;
-                };
-                if (!signed_in) return fail(request, .forbidden, "Registration closed");
-            }
-            var read_buf: [4096]u8 = undefined;
-            var body_buf: [4096]u8 = undefined;
-            const body = try auth.readJsonPost(request, &read_buf, &body_buf) orelse return;
-
-            const parsed = std.json.parseFromSlice(RegisterRequest, std.heap.smp_allocator, body, .{ .ignore_unknown_fields = true }) catch {
-                return fail(request, .bad_request, "Invalid JSON");
-            };
-            defer parsed.deinit();
-            const reg = parsed.value;
-
-            // Decode clientDataJSON
-            var client_data_raw: [1024]u8 = undefined;
-            const client_data_len = base64url.Decoder.calcSizeForSlice(reg.clientDataJSON) catch {
-                return fail(request, .bad_request, "Invalid base64");
-            };
-            if (client_data_len > client_data_raw.len) {
-                return fail(request, .bad_request, "clientDataJSON too large");
-            }
-            base64url.Decoder.decode(&client_data_raw, reg.clientDataJSON) catch {
-                return fail(request, .bad_request, "Invalid base64");
-            };
-            const client_data_json = client_data_raw[0..client_data_len];
-
-            // Parse and verify clientDataJSON
-            const client_data = std.json.parseFromSlice(ClientData, std.heap.smp_allocator, client_data_json, .{ .ignore_unknown_fields = true }) catch {
-                return fail(request, .bad_request, "Invalid clientDataJSON");
-            };
-            defer client_data.deinit();
-
-            if (!std.mem.eql(u8, client_data.value.type, "webauthn.create")) {
-                return fail(request, .bad_request, "Wrong type");
-            }
-            if (!std.mem.eql(u8, client_data.value.origin, auth.config.origin)) {
-                return fail(request, .bad_request, "Wrong origin");
-            }
-
-            // Verify challenge
-            var challenge_raw: [32]u8 = undefined;
-            const chal_len = base64url.Decoder.calcSizeForSlice(client_data.value.challenge) catch {
-                return fail(request, .bad_request, "Invalid challenge base64");
-            };
-            if (chal_len != 32) {
-                return fail(request, .bad_request, "Invalid challenge length");
-            }
-            base64url.Decoder.decode(&challenge_raw, client_data.value.challenge) catch {
-                return fail(request, .bad_request, "Invalid challenge base64");
-            };
-            if (!auth.checkChallenge(.create, challenge_state, challenge_raw, Io.Timestamp.now(io, .real).toSeconds())) {
-                return fail(request, .bad_request, "Unknown challenge");
-            }
-
-            // Decode attestationObject (CBOR)
-            var att_raw: [2048]u8 = undefined;
-            const att_len = base64url.Decoder.calcSizeForSlice(reg.attestationObject) catch {
-                return fail(request, .bad_request, "Invalid attestation base64");
-            };
-            if (att_len > att_raw.len) {
-                return fail(request, .bad_request, "attestationObject too large");
-            }
-            base64url.Decoder.decode(&att_raw, reg.attestationObject) catch {
-                return fail(request, .bad_request, "Invalid attestation base64");
-            };
-            const att_bytes = att_raw[0..att_len];
-
-            const auth_data_slice = parseAttestationObject(att_bytes) catch |err| switch (err) {
-                error.InvalidAttestationObject => return fail(request, .bad_request, "Invalid attestation object"),
-                error.UnsupportedAttestation => return fail(request, .bad_request, "Unsupported attestation format"),
-            };
-
-            // Parse authData: rpIdHash(32) + flags(1) + signCount(4) + aaguid(16) + credIdLen(2) + credId + coseKey
-            if (auth_data_slice.len < 55) {
-                return fail(request, .bad_request, "authData too short");
-            }
-
-            // Verify rpIdHash
-            var expected_rp_hash: [32]u8 = undefined;
-            Sha256.hash(auth.config.rp_id, &expected_rp_hash, .{});
-            if (!std.mem.eql(u8, auth_data_slice[0..32], &expected_rp_hash)) {
-                return fail(request, .bad_request, "rpIdHash mismatch");
-            }
-
-            // Verify flags: UP (bit 0) and AT (bit 6) must be set for registration
-            const flags = auth_data_slice[32];
-            if (flags & 0x41 != 0x41) {
-                return fail(request, .bad_request, "Missing UP or AT flag");
-            }
-
-            // aaguid at offset 37..53, credIdLen at 53..55
-            const cred_id_len = std.mem.readInt(u16, auth_data_slice[53..55], .big);
-            const cred_data_start: usize = 55;
-            const cred_data_end = cred_data_start + cred_id_len;
-
-            if (cred_id_len == 0 or cred_id_len > max_cred_id_len) {
-                return fail(request, .bad_request, "Invalid credential ID length");
-            }
-            if (auth_data_slice.len < cred_data_end) {
-                return fail(request, .bad_request, "authData truncated");
-            }
-
-            const cred_id_bytes = auth_data_slice[cred_data_start..cred_data_end];
-            const cose_key_bytes = auth_data_slice[cred_data_end..];
-
-            // Parse COSE key to get public key
-            const pub_key = parseCoseKey(cose_key_bytes) catch {
-                return fail(request, .bad_request, "Invalid COSE key");
-            };
-
-            // Serialize public key to SEC1 uncompressed (65 bytes)
-            const sec1 = pub_key.toUncompressedSec1();
-
-            // checkChallenge passed, so the state is there.
-            const handle = challenge_state.?[challenge_state_base_len..];
-            const Stored = union(enum) { user: i64, closed, wrong_user, duplicate, failed };
-            const stored: Stored = blk: {
-                const slot = try ctx.pool.acquire(io);
-                defer ctx.pool.release(io, slot);
-                const qs = queries(slot);
-                var tx = slot.db.begin() catch {
-                    log.err("begin registration failed: {s}", .{slot.db.conn.lastError()});
-                    break :blk .failed;
-                };
-                defer tx.end();
-                // Inside the transaction, so a logout either commits first
-                // or waits for this registration. Read-only: a failed touch
-                // could end the transaction, leaving the inserts below to
-                // autocommit.
-                const now = Io.Timestamp.now(io, .real).toSeconds();
-                const signed_in = auth.sessionUser(qs, slot.db, token, now, false);
-                const existing: ?i64 = if (qs.select_user_by_handle.run(@src(), slot.db, .{zqlite.blob(handle)})) |row| id: {
-                    defer row.deinit();
-                    break :id row.get(.id);
-                } else null;
-                const user = if (existing) |id| user: {
-                    // The handle names an account, so only its owner may add
-                    // to it, even with a valid challenge for it.
-                    if (signed_in != id) break :blk .wrong_user;
-                    break :user id;
-                } else user: {
-                    if (!auth.config.allow_registration) break :blk .closed;
-                    qs.insert_user.run(@src(), slot.db, .{zqlite.blob(handle)}) catch {
-                        log.err("insert user failed: {s}", .{slot.db.conn.lastError()});
-                        break :blk .failed;
-                    };
-                    break :user slot.db.conn.lastInsertedRowId();
-                };
-                qs.insert_credential.run(@src(), slot.db, .{
-                    user,
-                    zqlite.blob(cred_id_bytes),
-                    zqlite.blob(&sec1),
-                }) catch |err| {
-                    if (err == error.ConstraintUnique) break :blk .duplicate;
-                    log.err("insert credential failed: {s}", .{slot.db.conn.lastError()});
-                    break :blk .failed;
-                };
-                tx.commit() catch {
-                    log.err("commit registration failed: {s}", .{slot.db.conn.lastError()});
-                    break :blk .failed;
-                };
-                break :blk .{ .user = user };
-            };
-            const user = switch (stored) {
-                .user => |id| id,
-                .closed => return fail(request, .forbidden, "Registration closed"),
-                .wrong_user => return fail(request, .forbidden, "Not signed in as this user"),
-                .duplicate => return fail(request, .conflict, "Credential already registered"),
-                .failed => return fail(request, .internal_server_error, "Internal Server Error"),
-            };
-
-            log.info("Registered credential ({} bytes) for user {}", .{ cred_id_bytes.len, user });
-
-            var cookie_buf: [challenge_cookie_buf_len]u8 = undefined;
-            try request.respond("{\"ok\":true}", .{
-                .extra_headers = &.{
-                    .{ .name = "content-type", .value = "application/json" },
-                    .{ .name = "set-cookie", .value = auth.challengeCookie(&cookie_buf, .create, "", 0) },
-                },
-            });
-        }
-
-        pub fn handleLoginChallenge(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
-            const auth = ctx.auth;
-            if (!try server.checkExpect(request)) return;
-            var cookie_buf: [challenge_cookie_buf_len]u8 = undefined;
-            const issued = try auth.issueChallenge(request, io, .get, {}, &cookie_buf) orelse return;
-
-            var challenge_b64_buf: [64]u8 = undefined;
-            const challenge_b64 = base64url.Encoder.encode(&challenge_b64_buf, &issued.challenge);
-
-            var write_buf: [4096]u8 = undefined;
-            var body_writer = try request.respondStreaming(&write_buf, .{
-                .respond_options = .{
-                    .keep_alive = server.keepAliveOverUnreadBody(request),
-                    .extra_headers = &.{
-                        .{ .name = "content-type", .value = "application/json" },
-                        // Each response is a fresh challenge and its cookie.
-                        .{ .name = "cache-control", .value = "no-store" },
-                        .{ .name = "set-cookie", .value = issued.cookie },
-                    },
-                },
-            });
-
-            try body_writer.writer.print(
-                \\{{"challenge":"{s}","rpId":{f},"userVerification":"preferred"}}
-            , .{ challenge_b64, std.json.fmt(auth.config.rp_id, .{}) });
-            try body_writer.end();
-        }
-
-        pub fn handleLogin(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
-            const auth = ctx.auth;
-            // Read before the body, which invalidates header strings.
-            const challenge_state = readChallengeState(request, .get);
-            var read_buf: [4096]u8 = undefined;
-            var body_buf: [4096]u8 = undefined;
-            const body = try auth.readJsonPost(request, &read_buf, &body_buf) orelse return;
-
-            const parsed = std.json.parseFromSlice(LoginRequest, std.heap.smp_allocator, body, .{ .ignore_unknown_fields = true }) catch {
-                return fail(request, .bad_request, "Invalid JSON");
-            };
-            defer parsed.deinit();
-            const login = parsed.value;
-
-            // Decode clientDataJSON
-            var client_data_raw: [1024]u8 = undefined;
-            const client_data_len = base64url.Decoder.calcSizeForSlice(login.clientDataJSON) catch {
-                return fail(request, .bad_request, "Invalid base64");
-            };
-            if (client_data_len > client_data_raw.len) {
-                return fail(request, .bad_request, "clientDataJSON too large");
-            }
-            base64url.Decoder.decode(&client_data_raw, login.clientDataJSON) catch {
-                return fail(request, .bad_request, "Invalid base64");
-            };
-            const client_data_json = client_data_raw[0..client_data_len];
-
-            // Parse and verify clientDataJSON
-            const client_data = std.json.parseFromSlice(ClientData, std.heap.smp_allocator, client_data_json, .{ .ignore_unknown_fields = true }) catch {
-                return fail(request, .bad_request, "Invalid clientDataJSON");
-            };
-            defer client_data.deinit();
-
-            if (!std.mem.eql(u8, client_data.value.type, "webauthn.get")) {
-                return fail(request, .bad_request, "Wrong type");
-            }
-            if (!std.mem.eql(u8, client_data.value.origin, auth.config.origin)) {
-                return fail(request, .bad_request, "Wrong origin");
-            }
-
-            // Verify challenge
-            var challenge_raw: [32]u8 = undefined;
-            const chal_len = base64url.Decoder.calcSizeForSlice(client_data.value.challenge) catch {
-                return fail(request, .bad_request, "Invalid challenge base64");
-            };
-            if (chal_len != 32) {
-                return fail(request, .bad_request, "Invalid challenge length");
-            }
-            base64url.Decoder.decode(&challenge_raw, client_data.value.challenge) catch {
-                return fail(request, .bad_request, "Invalid challenge base64");
-            };
-            if (!auth.checkChallenge(.get, challenge_state, challenge_raw, Io.Timestamp.now(io, .real).toSeconds())) {
-                return fail(request, .bad_request, "Unknown challenge");
-            }
-
-            // Decode credential ID
-            var cred_id_raw: [max_cred_id_len]u8 = undefined;
-            const cred_id_len = base64url.Decoder.calcSizeForSlice(login.id) catch {
-                return fail(request, .bad_request, "Invalid credential ID base64");
-            };
-            if (cred_id_len > cred_id_raw.len) {
-                return fail(request, .bad_request, "Credential ID too long");
-            }
-            base64url.Decoder.decode(&cred_id_raw, login.id) catch {
-                return fail(request, .bad_request, "Invalid credential ID base64");
-            };
-
-            // Decode authenticatorData
-            var auth_data_raw: [512]u8 = undefined;
-            const auth_data_len = base64url.Decoder.calcSizeForSlice(login.authenticatorData) catch {
-                return fail(request, .bad_request, "Invalid authenticatorData base64");
-            };
-            if (auth_data_len > auth_data_raw.len) {
-                return fail(request, .bad_request, "authenticatorData too large");
-            }
-            base64url.Decoder.decode(&auth_data_raw, login.authenticatorData) catch {
-                return fail(request, .bad_request, "Invalid authenticatorData base64");
-            };
-            const auth_data = auth_data_raw[0..auth_data_len];
-
-            // Decode signature
-            var sig_raw: [256]u8 = undefined;
-            const sig_len = base64url.Decoder.calcSizeForSlice(login.signature) catch {
-                return fail(request, .bad_request, "Invalid signature base64");
-            };
-            if (sig_len > sig_raw.len) {
-                return fail(request, .bad_request, "Signature too large");
-            }
-            base64url.Decoder.decode(&sig_raw, login.signature) catch {
-                return fail(request, .bad_request, "Invalid signature base64");
-            };
-
-            // Verify rpIdHash
-            if (auth_data_len < 37) {
-                return fail(request, .bad_request, "authenticatorData too short");
-            }
-            var expected_rp_hash: [32]u8 = undefined;
-            Sha256.hash(auth.config.rp_id, &expected_rp_hash, .{});
-            if (!std.mem.eql(u8, auth_data[0..32], &expected_rp_hash)) {
-                return fail(request, .bad_request, "rpIdHash mismatch");
-            }
-
-            // Verify UP flag (bit 0) must be set for login
-            if (auth_data[32] & 0x01 != 0x01) {
-                return fail(request, .bad_request, "Missing UP flag");
-            }
-
-            // Verify signature: signed_data = authenticatorData ++ sha256(clientDataJSON)
-            var client_data_hash: [32]u8 = undefined;
-            Sha256.hash(client_data_json, &client_data_hash, .{});
-            var signed_data: [544]u8 = undefined; // 512 (max auth_data) + 32 (hash)
-            @memcpy(signed_data[0..auth_data_len], auth_data);
-            @memcpy(signed_data[auth_data_len .. auth_data_len + 32], &client_data_hash);
-
-            const sig = EcdsaP256Sha256.Signature.fromDer(sig_raw[0..sig_len]) catch {
-                return fail(request, .bad_request, "Invalid signature format");
-            };
-
-            // Copied out so the connection goes back before the signature
-            // check, and so no cursor is left open on it.
-            var sec1: [65]u8 = undefined;
-            const Found = union(enum) { missing, corrupt, user: i64 };
-            const found: Found = blk: {
-                const slot = try ctx.pool.acquire(io);
-                defer ctx.pool.release(io, slot);
-                const cred_row = queries(slot).select_credential.run(@src(), slot.db, .{
-                    zqlite.blob(cred_id_raw[0..cred_id_len]),
-                }) orelse break :blk .missing;
-                defer cred_row.deinit();
-                const sec1_blob = cred_row.textNoDupe(.public_key);
-                if (sec1_blob.len != sec1.len) break :blk .corrupt;
-                @memcpy(&sec1, sec1_blob);
-                break :blk .{ .user = cred_row.get(.user) };
-            };
-            const user = switch (found) {
-                .missing => return fail(request, .bad_request, "Unknown credential"),
-                .corrupt => return fail(request, .internal_server_error, "Corrupted credential"),
-                .user => |id| id,
-            };
-
-            const pub_key = EcdsaP256Sha256.PublicKey.fromSec1(&sec1) catch {
-                return fail(request, .internal_server_error, "Corrupted credential key");
-            };
-
-            sig.verify(signed_data[0 .. auth_data_len + 32], pub_key) catch {
-                return fail(request, .bad_request, "Signature verification failed");
-            };
-
-            var token: [16]u8 = undefined;
-            io.randomSecure(&token) catch |err| switch (err) {
+    const Account = union(enum) { new, existing: UserHandle, corrupt };
+    const account: Account = blk: {
+        if (token == null and !auth.config.debug_bypass) break :blk .new;
+        const conn = try auth.pool.acquire(io);
+        defer auth.pool.release(io, conn);
+        const now = Io.Timestamp.now(io, .real).toSeconds();
+        const user = auth.sessionUser(conn, token, now, true) orelse break :blk .new;
+        const row = Query.run(.select_user_handle, conn, .{user}) orelse break :blk .corrupt;
+        defer row.deinit();
+        const handle = row.blobNoDupe(.handle);
+        if (handle.len != user_handle_len) break :blk .corrupt;
+        break :blk .{ .existing = handle[0..user_handle_len].* };
+    };
+    var handle: UserHandle = undefined;
+    switch (account) {
+        .existing => |h| handle = h,
+        .corrupt => return fail(request, .internal_server_error, "Corrupted user"),
+        .new => {
+            if (add) return fail(request, .unauthorized, "Not signed in");
+            if (!auth.config.allow_registration) return fail(request, .forbidden, "Registration closed");
+            io.randomSecure(&handle) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
             };
+        },
+    }
 
-            const session_ok = blk: {
-                const slot = try ctx.pool.acquire(io);
-                defer ctx.pool.release(io, slot);
-                const now = Io.Timestamp.now(io, .real).toSeconds();
-                auth.createSession(queries(slot), slot.db, token, user, now) catch {
-                    log.err("create session failed: {s}", .{slot.db.conn.lastError()});
-                    break :blk false;
-                };
-                break :blk true;
-            };
-            if (!session_ok) {
-                return fail(request, .internal_server_error, "Internal Server Error");
-            }
+    var cookie_buf: [challenge_cookie_buf_len]u8 = undefined;
+    const issued = try auth.issueChallenge(request, io, .create, handle, &cookie_buf) orelse return;
 
-            const token_hex = std.fmt.bytesToHex(token, .lower);
-            var cookie_buf: [cookie_buf_len]u8 = undefined;
-            const cookie = auth.sessionCookie(&cookie_buf, &token_hex, auth.cookieMaxAge());
+    var challenge_b64_buf: [64]u8 = undefined;
+    const challenge_b64 = base64url.Encoder.encode(&challenge_b64_buf, &issued.challenge);
+    var handle_b64_buf: [base64url.Encoder.calcSize(user_handle_len)]u8 = undefined;
+    const handle_b64 = base64url.Encoder.encode(&handle_b64_buf, &handle);
 
-            log.info("Login successful, session created", .{});
+    var write_buf: [4096]u8 = undefined;
+    var body_writer = try request.respondStreaming(&write_buf, .{
+        .respond_options = .{
+            .keep_alive = server.keepAliveOverUnreadBody(request),
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = "application/json" },
+                // Each response is a fresh challenge and its cookie.
+                .{ .name = "cache-control", .value = "no-store" },
+                .{ .name = "set-cookie", .value = issued.cookie },
+            },
+        },
+    });
 
-            var challenge_cookie_buf: [challenge_cookie_buf_len]u8 = undefined;
-            try request.respond("{\"ok\":true}", .{
-                .extra_headers = &.{
-                    .{ .name = "content-type", .value = "application/json" },
-                    .{ .name = "set-cookie", .value = cookie },
-                    .{ .name = "set-cookie", .value = auth.challengeCookie(&challenge_cookie_buf, .get, "", 0) },
-                },
-            });
-        }
+    try body_writer.writer.print(
+        \\{{"challenge":"{s}","rp":{{"name":{f},"id":{f}}},"pubKeyCredParams":[{{"type":"public-key","alg":-7}}],"authenticatorSelection":{{"userVerification":"preferred","residentKey":"preferred"}},"attestation":"none","user":{{"id":"{s}","name":"user","displayName":"User"}}}}
+    , .{ challenge_b64, std.json.fmt(auth.config.app_name, .{}), std.json.fmt(auth.config.rp_id, .{}), handle_b64 });
+    try body_writer.end();
+}
 
-        pub fn handleLogout(ctx: Self, request: *std.http.Server.Request, io: Io) !void {
-            if (!try server.checkExpect(request)) return;
-            if (!ctx.auth.sameOrigin(request)) return fail(request, .forbidden, "Cross-origin request");
-
-            const token = parseSessionToken(request);
-            if (token) |t| {
-                const hash = hashToken(t);
-                const deleted = blk: {
-                    const slot = try ctx.pool.acquire(io);
-                    defer ctx.pool.release(io, slot);
-                    queries(slot).delete_session.run(@src(), slot.db, .{
-                        zqlite.blob(&hash),
-                    }) catch {
-                        log.err("delete session failed: {s}", .{slot.db.conn.lastError()});
-                        break :blk false;
-                    };
-                    break :blk true;
-                };
-                if (!deleted) return fail(request, .internal_server_error, "Internal Server Error");
-            }
-
-            // The clear repeats every attribute, Domain in particular, or a
-            // domain-scoped session cookie survives logout.
-            var cookie_buf: [cookie_buf_len]u8 = undefined;
-            const cookie = ctx.auth.sessionCookie(&cookie_buf, "", 0);
-            // Logout never reads its body.
-            try request.respond("", .{
-                .status = .see_other,
-                .keep_alive = server.keepAliveOverUnreadBody(request),
-                .extra_headers = &.{
-                    .{ .name = "location", .value = "/" },
-                    .{ .name = "set-cookie", .value = cookie },
-                },
-            });
-        }
-
-        /// The signed-in user's id, or null. This is authentication, not
-        /// authorization: with registration open, anyone can become a user.
-        pub fn getSession(ctx: Self, request: *std.http.Server.Request, io: Io) Io.Cancelable!?i64 {
-            if (ctx.auth.config.debug_bypass) return 1;
-
-            const token = parseSessionToken(request) orelse return null;
-
-            const slot = try ctx.pool.acquire(io);
-            defer ctx.pool.release(io, slot);
-            // Read after the wait for a slot, which can cross an expiry.
+/// Stores a new passkey for the user its challenge named: the
+/// signed-in user, or a new one if registration is open.
+pub fn handleRegister(auth: *Auth, request: *std.http.Server.Request, io: Io) !void {
+    // `readJsonPost` checks again; this one makes a bad Expect a 417
+    // even when registration is closed, as on the challenge GET.
+    if (!try server.checkExpect(request)) return;
+    // Read before the body, which invalidates header strings.
+    const challenge_state = readChallengeState(request, .create);
+    const token = parseSessionToken(request);
+    // With registration closed, refuse anyone not signed in before
+    // reading the body. The transaction below checks again.
+    if (!auth.config.allow_registration) {
+        const signed_in = blk: {
+            if (token == null and !auth.config.debug_bypass) break :blk false;
+            const conn = try auth.pool.acquire(io);
+            defer auth.pool.release(io, conn);
             const now = Io.Timestamp.now(io, .real).toSeconds();
-            return ctx.auth.findSession(queries(slot), slot.db, token, now, true);
-        }
+            break :blk auth.sessionUser(conn, token, now, true) != null;
+        };
+        if (!signed_in) return fail(request, .forbidden, "Registration closed");
+    }
+    var read_buf: [4096]u8 = undefined;
+    var body_buf: [4096]u8 = undefined;
+    const body = try auth.readJsonPost(request, &read_buf, &body_buf) orelse return;
+
+    const parsed = std.json.parseFromSlice(RegisterRequest, std.heap.smp_allocator, body, .{ .ignore_unknown_fields = true }) catch {
+        return fail(request, .bad_request, "Invalid JSON");
     };
+    defer parsed.deinit();
+    const reg = parsed.value;
+
+    // Decode clientDataJSON
+    var client_data_raw: [1024]u8 = undefined;
+    const client_data_len = base64url.Decoder.calcSizeForSlice(reg.clientDataJSON) catch {
+        return fail(request, .bad_request, "Invalid base64");
+    };
+    if (client_data_len > client_data_raw.len) {
+        return fail(request, .bad_request, "clientDataJSON too large");
+    }
+    base64url.Decoder.decode(&client_data_raw, reg.clientDataJSON) catch {
+        return fail(request, .bad_request, "Invalid base64");
+    };
+    const client_data_json = client_data_raw[0..client_data_len];
+
+    // Parse and verify clientDataJSON
+    const client_data = std.json.parseFromSlice(ClientData, std.heap.smp_allocator, client_data_json, .{ .ignore_unknown_fields = true }) catch {
+        return fail(request, .bad_request, "Invalid clientDataJSON");
+    };
+    defer client_data.deinit();
+
+    if (!std.mem.eql(u8, client_data.value.type, "webauthn.create")) {
+        return fail(request, .bad_request, "Wrong type");
+    }
+    if (!std.mem.eql(u8, client_data.value.origin, auth.config.origin)) {
+        return fail(request, .bad_request, "Wrong origin");
+    }
+
+    // Verify challenge
+    var challenge_raw: [32]u8 = undefined;
+    const chal_len = base64url.Decoder.calcSizeForSlice(client_data.value.challenge) catch {
+        return fail(request, .bad_request, "Invalid challenge base64");
+    };
+    if (chal_len != 32) {
+        return fail(request, .bad_request, "Invalid challenge length");
+    }
+    base64url.Decoder.decode(&challenge_raw, client_data.value.challenge) catch {
+        return fail(request, .bad_request, "Invalid challenge base64");
+    };
+    if (!auth.checkChallenge(.create, challenge_state, challenge_raw, Io.Timestamp.now(io, .real).toSeconds())) {
+        return fail(request, .bad_request, "Unknown challenge");
+    }
+
+    // Decode attestationObject (CBOR)
+    var att_raw: [2048]u8 = undefined;
+    const att_len = base64url.Decoder.calcSizeForSlice(reg.attestationObject) catch {
+        return fail(request, .bad_request, "Invalid attestation base64");
+    };
+    if (att_len > att_raw.len) {
+        return fail(request, .bad_request, "attestationObject too large");
+    }
+    base64url.Decoder.decode(&att_raw, reg.attestationObject) catch {
+        return fail(request, .bad_request, "Invalid attestation base64");
+    };
+    const att_bytes = att_raw[0..att_len];
+
+    const auth_data_slice = parseAttestationObject(att_bytes) catch |err| switch (err) {
+        error.InvalidAttestationObject => return fail(request, .bad_request, "Invalid attestation object"),
+        error.UnsupportedAttestation => return fail(request, .bad_request, "Unsupported attestation format"),
+    };
+
+    // Parse authData: rpIdHash(32) + flags(1) + signCount(4) + aaguid(16) + credIdLen(2) + credId + coseKey
+    if (auth_data_slice.len < 55) {
+        return fail(request, .bad_request, "authData too short");
+    }
+
+    // Verify rpIdHash
+    var expected_rp_hash: [32]u8 = undefined;
+    Sha256.hash(auth.config.rp_id, &expected_rp_hash, .{});
+    if (!std.mem.eql(u8, auth_data_slice[0..32], &expected_rp_hash)) {
+        return fail(request, .bad_request, "rpIdHash mismatch");
+    }
+
+    // Verify flags: UP (bit 0) and AT (bit 6) must be set for registration
+    const flags = auth_data_slice[32];
+    if (flags & 0x41 != 0x41) {
+        return fail(request, .bad_request, "Missing UP or AT flag");
+    }
+
+    // aaguid at offset 37..53, credIdLen at 53..55
+    const cred_id_len = std.mem.readInt(u16, auth_data_slice[53..55], .big);
+    const cred_data_start: usize = 55;
+    const cred_data_end = cred_data_start + cred_id_len;
+
+    if (cred_id_len == 0 or cred_id_len > max_cred_id_len) {
+        return fail(request, .bad_request, "Invalid credential ID length");
+    }
+    if (auth_data_slice.len < cred_data_end) {
+        return fail(request, .bad_request, "authData truncated");
+    }
+
+    const cred_id_bytes = auth_data_slice[cred_data_start..cred_data_end];
+    const cose_key_bytes = auth_data_slice[cred_data_end..];
+
+    // Parse COSE key to get public key
+    const pub_key = parseCoseKey(cose_key_bytes) catch {
+        return fail(request, .bad_request, "Invalid COSE key");
+    };
+
+    // Serialize public key to SEC1 uncompressed (65 bytes)
+    const sec1 = pub_key.toUncompressedSec1();
+
+    // checkChallenge passed, so the state is there.
+    const handle = challenge_state.?[challenge_state_base_len..];
+    const Stored = union(enum) { user: i64, closed, wrong_user, duplicate, failed };
+    const stored: Stored = blk: {
+        const conn = try auth.pool.acquire(io);
+        defer auth.pool.release(io, conn);
+        var tx = conn.begin() catch {
+            log.err("begin registration failed: {s}", .{conn.lastError()});
+            break :blk .failed;
+        };
+        defer tx.end();
+        // Inside the transaction, so a logout either commits first
+        // or waits for this registration. Read-only: a failed touch
+        // could end the transaction, leaving the inserts below to
+        // autocommit.
+        const now = Io.Timestamp.now(io, .real).toSeconds();
+        const signed_in = auth.sessionUser(conn, token, now, false);
+        const existing: ?i64 = if (Query.run(.select_user_by_handle, conn, .{zqlite.blob(handle)})) |row| id: {
+            defer row.deinit();
+            break :id row.get(.id);
+        } else null;
+        const user = if (existing) |id| user: {
+            // The handle names an account, so only its owner may add
+            // to it, even with a valid challenge for it.
+            if (signed_in != id) break :blk .wrong_user;
+            break :user id;
+        } else user: {
+            if (!auth.config.allow_registration) break :blk .closed;
+            Query.run(.insert_user, conn, .{zqlite.blob(handle)}) catch {
+                log.err("insert user failed: {s}", .{conn.lastError()});
+                break :blk .failed;
+            };
+            break :user conn.raw.lastInsertedRowId();
+        };
+        Query.run(.insert_credential, conn, .{
+            user,
+            zqlite.blob(cred_id_bytes),
+            zqlite.blob(&sec1),
+        }) catch |err| {
+            if (err == error.ConstraintUnique) break :blk .duplicate;
+            log.err("insert credential failed: {s}", .{conn.lastError()});
+            break :blk .failed;
+        };
+        tx.commit() catch {
+            log.err("commit registration failed: {s}", .{conn.lastError()});
+            break :blk .failed;
+        };
+        break :blk .{ .user = user };
+    };
+    const user = switch (stored) {
+        .user => |id| id,
+        .closed => return fail(request, .forbidden, "Registration closed"),
+        .wrong_user => return fail(request, .forbidden, "Not signed in as this user"),
+        .duplicate => return fail(request, .conflict, "Credential already registered"),
+        .failed => return fail(request, .internal_server_error, "Internal Server Error"),
+    };
+
+    log.info("Registered credential ({} bytes) for user {}", .{ cred_id_bytes.len, user });
+
+    var cookie_buf: [challenge_cookie_buf_len]u8 = undefined;
+    try request.respond("{\"ok\":true}", .{
+        .extra_headers = &.{
+            .{ .name = "content-type", .value = "application/json" },
+            .{ .name = "set-cookie", .value = auth.challengeCookie(&cookie_buf, .create, "", 0) },
+        },
+    });
+}
+
+pub fn handleLoginChallenge(auth: *Auth, request: *std.http.Server.Request, io: Io) !void {
+    if (!try server.checkExpect(request)) return;
+    var cookie_buf: [challenge_cookie_buf_len]u8 = undefined;
+    const issued = try auth.issueChallenge(request, io, .get, {}, &cookie_buf) orelse return;
+
+    var challenge_b64_buf: [64]u8 = undefined;
+    const challenge_b64 = base64url.Encoder.encode(&challenge_b64_buf, &issued.challenge);
+
+    var write_buf: [4096]u8 = undefined;
+    var body_writer = try request.respondStreaming(&write_buf, .{
+        .respond_options = .{
+            .keep_alive = server.keepAliveOverUnreadBody(request),
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = "application/json" },
+                // Each response is a fresh challenge and its cookie.
+                .{ .name = "cache-control", .value = "no-store" },
+                .{ .name = "set-cookie", .value = issued.cookie },
+            },
+        },
+    });
+
+    try body_writer.writer.print(
+        \\{{"challenge":"{s}","rpId":{f},"userVerification":"preferred"}}
+    , .{ challenge_b64, std.json.fmt(auth.config.rp_id, .{}) });
+    try body_writer.end();
+}
+
+pub fn handleLogin(auth: *Auth, request: *std.http.Server.Request, io: Io) !void {
+    // Read before the body, which invalidates header strings.
+    const challenge_state = readChallengeState(request, .get);
+    var read_buf: [4096]u8 = undefined;
+    var body_buf: [4096]u8 = undefined;
+    const body = try auth.readJsonPost(request, &read_buf, &body_buf) orelse return;
+
+    const parsed = std.json.parseFromSlice(LoginRequest, std.heap.smp_allocator, body, .{ .ignore_unknown_fields = true }) catch {
+        return fail(request, .bad_request, "Invalid JSON");
+    };
+    defer parsed.deinit();
+    const login = parsed.value;
+
+    // Decode clientDataJSON
+    var client_data_raw: [1024]u8 = undefined;
+    const client_data_len = base64url.Decoder.calcSizeForSlice(login.clientDataJSON) catch {
+        return fail(request, .bad_request, "Invalid base64");
+    };
+    if (client_data_len > client_data_raw.len) {
+        return fail(request, .bad_request, "clientDataJSON too large");
+    }
+    base64url.Decoder.decode(&client_data_raw, login.clientDataJSON) catch {
+        return fail(request, .bad_request, "Invalid base64");
+    };
+    const client_data_json = client_data_raw[0..client_data_len];
+
+    // Parse and verify clientDataJSON
+    const client_data = std.json.parseFromSlice(ClientData, std.heap.smp_allocator, client_data_json, .{ .ignore_unknown_fields = true }) catch {
+        return fail(request, .bad_request, "Invalid clientDataJSON");
+    };
+    defer client_data.deinit();
+
+    if (!std.mem.eql(u8, client_data.value.type, "webauthn.get")) {
+        return fail(request, .bad_request, "Wrong type");
+    }
+    if (!std.mem.eql(u8, client_data.value.origin, auth.config.origin)) {
+        return fail(request, .bad_request, "Wrong origin");
+    }
+
+    // Verify challenge
+    var challenge_raw: [32]u8 = undefined;
+    const chal_len = base64url.Decoder.calcSizeForSlice(client_data.value.challenge) catch {
+        return fail(request, .bad_request, "Invalid challenge base64");
+    };
+    if (chal_len != 32) {
+        return fail(request, .bad_request, "Invalid challenge length");
+    }
+    base64url.Decoder.decode(&challenge_raw, client_data.value.challenge) catch {
+        return fail(request, .bad_request, "Invalid challenge base64");
+    };
+    if (!auth.checkChallenge(.get, challenge_state, challenge_raw, Io.Timestamp.now(io, .real).toSeconds())) {
+        return fail(request, .bad_request, "Unknown challenge");
+    }
+
+    // Decode credential ID
+    var cred_id_raw: [max_cred_id_len]u8 = undefined;
+    const cred_id_len = base64url.Decoder.calcSizeForSlice(login.id) catch {
+        return fail(request, .bad_request, "Invalid credential ID base64");
+    };
+    if (cred_id_len > cred_id_raw.len) {
+        return fail(request, .bad_request, "Credential ID too long");
+    }
+    base64url.Decoder.decode(&cred_id_raw, login.id) catch {
+        return fail(request, .bad_request, "Invalid credential ID base64");
+    };
+
+    // Decode authenticatorData
+    var auth_data_raw: [512]u8 = undefined;
+    const auth_data_len = base64url.Decoder.calcSizeForSlice(login.authenticatorData) catch {
+        return fail(request, .bad_request, "Invalid authenticatorData base64");
+    };
+    if (auth_data_len > auth_data_raw.len) {
+        return fail(request, .bad_request, "authenticatorData too large");
+    }
+    base64url.Decoder.decode(&auth_data_raw, login.authenticatorData) catch {
+        return fail(request, .bad_request, "Invalid authenticatorData base64");
+    };
+    const auth_data = auth_data_raw[0..auth_data_len];
+
+    // Decode signature
+    var sig_raw: [256]u8 = undefined;
+    const sig_len = base64url.Decoder.calcSizeForSlice(login.signature) catch {
+        return fail(request, .bad_request, "Invalid signature base64");
+    };
+    if (sig_len > sig_raw.len) {
+        return fail(request, .bad_request, "Signature too large");
+    }
+    base64url.Decoder.decode(&sig_raw, login.signature) catch {
+        return fail(request, .bad_request, "Invalid signature base64");
+    };
+
+    // Verify rpIdHash
+    if (auth_data_len < 37) {
+        return fail(request, .bad_request, "authenticatorData too short");
+    }
+    var expected_rp_hash: [32]u8 = undefined;
+    Sha256.hash(auth.config.rp_id, &expected_rp_hash, .{});
+    if (!std.mem.eql(u8, auth_data[0..32], &expected_rp_hash)) {
+        return fail(request, .bad_request, "rpIdHash mismatch");
+    }
+
+    // Verify UP flag (bit 0) must be set for login
+    if (auth_data[32] & 0x01 != 0x01) {
+        return fail(request, .bad_request, "Missing UP flag");
+    }
+
+    // Verify signature: signed_data = authenticatorData ++ sha256(clientDataJSON)
+    var client_data_hash: [32]u8 = undefined;
+    Sha256.hash(client_data_json, &client_data_hash, .{});
+    var signed_data: [544]u8 = undefined; // 512 (max auth_data) + 32 (hash)
+    @memcpy(signed_data[0..auth_data_len], auth_data);
+    @memcpy(signed_data[auth_data_len .. auth_data_len + 32], &client_data_hash);
+
+    const sig = EcdsaP256Sha256.Signature.fromDer(sig_raw[0..sig_len]) catch {
+        return fail(request, .bad_request, "Invalid signature format");
+    };
+
+    // Copied out so the connection goes back before the signature
+    // check, and so no cursor is left open on it.
+    var sec1: [65]u8 = undefined;
+    const Found = union(enum) { missing, corrupt, user: i64 };
+    const found: Found = blk: {
+        const conn = try auth.pool.acquire(io);
+        defer auth.pool.release(io, conn);
+        const cred_row = Query.run(.select_credential, conn, .{
+            zqlite.blob(cred_id_raw[0..cred_id_len]),
+        }) orelse break :blk .missing;
+        defer cred_row.deinit();
+        const sec1_blob = cred_row.textNoDupe(.public_key);
+        if (sec1_blob.len != sec1.len) break :blk .corrupt;
+        @memcpy(&sec1, sec1_blob);
+        break :blk .{ .user = cred_row.get(.user) };
+    };
+    const user = switch (found) {
+        .missing => return fail(request, .bad_request, "Unknown credential"),
+        .corrupt => return fail(request, .internal_server_error, "Corrupted credential"),
+        .user => |id| id,
+    };
+
+    const pub_key = EcdsaP256Sha256.PublicKey.fromSec1(&sec1) catch {
+        return fail(request, .internal_server_error, "Corrupted credential key");
+    };
+
+    sig.verify(signed_data[0 .. auth_data_len + 32], pub_key) catch {
+        return fail(request, .bad_request, "Signature verification failed");
+    };
+
+    var token: [16]u8 = undefined;
+    io.randomSecure(&token) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
+    };
+
+    const session_ok = blk: {
+        const conn = try auth.pool.acquire(io);
+        defer auth.pool.release(io, conn);
+        const now = Io.Timestamp.now(io, .real).toSeconds();
+        auth.createSession(conn, token, user, now) catch {
+            log.err("create session failed: {s}", .{conn.lastError()});
+            break :blk false;
+        };
+        break :blk true;
+    };
+    if (!session_ok) {
+        return fail(request, .internal_server_error, "Internal Server Error");
+    }
+
+    const token_hex = std.fmt.bytesToHex(token, .lower);
+    var cookie_buf: [cookie_buf_len]u8 = undefined;
+    const cookie = auth.sessionCookie(&cookie_buf, &token_hex, auth.cookieMaxAge());
+
+    log.info("Login successful, session created", .{});
+
+    var challenge_cookie_buf: [challenge_cookie_buf_len]u8 = undefined;
+    try request.respond("{\"ok\":true}", .{
+        .extra_headers = &.{
+            .{ .name = "content-type", .value = "application/json" },
+            .{ .name = "set-cookie", .value = cookie },
+            .{ .name = "set-cookie", .value = auth.challengeCookie(&challenge_cookie_buf, .get, "", 0) },
+        },
+    });
+}
+
+pub fn handleLogout(auth: *Auth, request: *std.http.Server.Request, io: Io) !void {
+    if (!try server.checkExpect(request)) return;
+    if (!auth.sameOrigin(request)) return fail(request, .forbidden, "Cross-origin request");
+
+    const token = parseSessionToken(request);
+    if (token) |t| {
+        const hash = hashToken(t);
+        const deleted = blk: {
+            const conn = try auth.pool.acquire(io);
+            defer auth.pool.release(io, conn);
+            Query.run(.delete_session, conn, .{
+                zqlite.blob(&hash),
+            }) catch {
+                log.err("delete session failed: {s}", .{conn.lastError()});
+                break :blk false;
+            };
+            break :blk true;
+        };
+        if (!deleted) return fail(request, .internal_server_error, "Internal Server Error");
+    }
+
+    // The clear repeats every attribute, Domain in particular, or a
+    // domain-scoped session cookie survives logout.
+    var cookie_buf: [cookie_buf_len]u8 = undefined;
+    const cookie = auth.sessionCookie(&cookie_buf, "", 0);
+    // Logout never reads its body.
+    try request.respond("", .{
+        .status = .see_other,
+        .keep_alive = server.keepAliveOverUnreadBody(request),
+        .extra_headers = &.{
+            .{ .name = "location", .value = "/" },
+            .{ .name = "set-cookie", .value = cookie },
+        },
+    });
+}
+
+/// The signed-in user's id, or null. This is authentication, not
+/// authorization: with registration open, anyone can become a user.
+pub fn getSession(auth: *Auth, request: *std.http.Server.Request, io: Io) Io.Cancelable!?i64 {
+    if (auth.config.debug_bypass) return 1;
+
+    const token = parseSessionToken(request) orelse return null;
+
+    const conn = try auth.pool.acquire(io);
+    defer auth.pool.release(io, conn);
+    // Read after the wait for a connection, which can cross an expiry.
+    const now = Io.Timestamp.now(io, .real).toSeconds();
+    return auth.findSession(conn, token, now, true);
 }
 
 fn hashToken(token: [16]u8) [Sha256.digest_length]u8 {
@@ -695,21 +631,21 @@ fn cutoffs(auth: *const Auth, now: i64) Cutoffs {
 /// Stores a session for `token` at `now` (unix seconds), after deleting
 /// every expired one. Sessions are only created here, so the table holds
 /// the live sessions plus those that expired since the last login.
-fn createSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, user: i64, now: i64) !void {
+fn createSession(auth: *const Auth, conn: *database.Conn, token: [16]u8, user: i64, now: i64) !void {
     const cut = auth.cutoffs(now);
-    try qs.delete_expired_sessions.run(@src(), db, .{ .idle_cutoff = cut.idle, .age_cutoff = cut.age });
+    try Query.run(.delete_expired_sessions, conn, .{ .idle_cutoff = cut.idle, .age_cutoff = cut.age });
     const hash = hashToken(token);
-    try qs.insert_session.run(@src(), db, .{ .hash = zqlite.blob(&hash), .user = user, .now = now });
+    try Query.run(.insert_session, conn, .{ .hash = zqlite.blob(&hash), .user = user, .now = now });
 }
 
 /// The user of `token`'s session if it hasn't expired at `now` (unix
 /// seconds). With `touch`, a `last_seen` a day old is moved to `now`;
 /// without, nothing is written.
-fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, now: i64, touch: bool) ?i64 {
+fn findSession(auth: *const Auth, conn: *database.Conn, token: [16]u8, now: i64, touch: bool) ?i64 {
     const hash = hashToken(token);
     // The row is reset before the write below, so no read snapshot is open.
     const user, const created, const last_seen = blk: {
-        const row = qs.select_session.run(@src(), db, .{zqlite.blob(&hash)}) orelse return null;
+        const row = Query.run(.select_session, conn, .{zqlite.blob(&hash)}) orelse return null;
         defer row.deinit();
         break :blk .{ row.get(.user), row.get(.created), row.get(.last_seen) };
     };
@@ -718,21 +654,21 @@ fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u
     if (touch and now - last_seen >= last_seen_interval_s) {
         // The session is valid either way; a missed write only means the
         // idle timeout counts from the previous one.
-        qs.touch_session.run(@src(), db, .{
+        Query.run(.touch_session, conn, .{
             .now = now,
             .hash = zqlite.blob(&hash),
             .touch_cutoff = now - last_seen_interval_s,
         }) catch {
-            log.err("touch session failed: {s}", .{db.conn.lastError()});
+            log.err("touch session failed: {s}", .{conn.lastError()});
         };
     }
     return user;
 }
 
 /// The signed-in user: `token`'s live session, or user 1 under `debug_bypass`.
-fn sessionUser(auth: *const Auth, qs: *const Queries, db: Database, token: ?[16]u8, now: i64, touch: bool) ?i64 {
+fn sessionUser(auth: *const Auth, conn: *database.Conn, token: ?[16]u8, now: i64, touch: bool) ?i64 {
     if (auth.config.debug_bypass) return 1;
-    return auth.findSession(qs, db, token orelse return null, now, touch);
+    return auth.findSession(conn, token orelse return null, now, touch);
 }
 
 /// Whether the query string of `target` holds `flag`, bare or with a value.
@@ -1174,20 +1110,20 @@ test "init rejects cookie domains that would overflow or inject into Set-Cookie"
 
     var cfg = base;
     cfg.cookie_domain = "example.com; Path=/evil";
-    try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, std.testing.io));
+    try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, undefined, std.testing.io));
     for ([_][]const u8{ "", "example..com", "example.com.", "-example.com", "example-.com", "." }) |bad| {
         cfg.cookie_domain = bad;
-        try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, std.testing.io));
+        try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, undefined, std.testing.io));
     }
     var long_label: [64]u8 = @splat('a');
     cfg.cookie_domain = &long_label;
-    try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, std.testing.io));
+    try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, undefined, std.testing.io));
     const too_long = testDomain(max_cookie_domain_len + 1);
     cfg.cookie_domain = &too_long;
-    try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, std.testing.io));
+    try std.testing.expectError(error.InvalidCookieDomain, auth.init(cfg, undefined, std.testing.io));
     for ([_][]const u8{ "sub.example.com", ".example.com", "localhost", "a-b.example.com" }) |good| {
         cfg.cookie_domain = good;
-        try auth.init(cfg, std.testing.io);
+        try auth.init(cfg, undefined, std.testing.io);
     }
 }
 
@@ -1203,7 +1139,7 @@ test "session cookie fits the longest accepted domain" {
     var auth: Auth = undefined;
     const domain_buf = testDomain(max_cookie_domain_len);
     const domain: []const u8 = &domain_buf;
-    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x", .cookie_domain = domain }, std.testing.io);
+    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x", .cookie_domain = domain }, undefined, std.testing.io);
 
     var buf: [cookie_buf_len]u8 = undefined;
     const cookie = auth.sessionCookie(&buf, "0123456789abcdef0123456789abcdef", auth.cookieMaxAge());
@@ -1213,7 +1149,7 @@ test "session cookie fits the longest accepted domain" {
 
 test "clearing cookie repeats Domain and Secure" {
     var auth: Auth = undefined;
-    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x", .cookie_domain = "example.com" }, std.testing.io);
+    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x", .cookie_domain = "example.com" }, undefined, std.testing.io);
 
     var buf: [cookie_buf_len]u8 = undefined;
     try std.testing.expectEqualStrings(
@@ -1232,36 +1168,37 @@ test "JSON content type accepts parameters and rejects form encodings" {
 
 const TestSessions = struct {
     auth: Auth,
-    db: Database,
-    qs: Queries,
+    pool: *database.Pool,
+    conn: *database.Conn,
 
     const t0: i64 = 1_700_000_000;
     const day = std.time.s_per_day;
     const token: [16]u8 = @splat(0xab);
 
     fn init(ts: *TestSessions) !void {
-        ts.* = .{ .auth = undefined, .db = Database.init(Database.tables, std.testing.allocator, ":memory:"), .qs = undefined };
-        errdefer ts.db.close();
-        try ts.auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x" }, std.testing.io);
-        try ts.db.conn.execNoArgs("INSERT INTO auth_users (id, handle) VALUES (7, X'01')");
-        ts.qs = ts.db.initQueries(Queries);
+        const pool = try database.Pool.init(database.tables, enum {}, .{ .size = 1, .path = ":memory:", .gpa = std.testing.allocator });
+        errdefer pool.deinit();
+        ts.* = .{ .auth = undefined, .pool = pool, .conn = try pool.acquire(std.testing.io) };
+        errdefer pool.release(std.testing.io, ts.conn);
+        try ts.auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x" }, pool, std.testing.io);
+        try ts.conn.exec("INSERT INTO auth_users (id, handle) VALUES (7, X'01')");
     }
 
     fn deinit(ts: *TestSessions) void {
-        ts.db.deinitQueries(Queries, &ts.qs);
-        ts.db.close();
+        ts.pool.release(std.testing.io, ts.conn);
+        ts.pool.deinit();
     }
 
     fn create(ts: *TestSessions, tok: [16]u8, now: i64) !void {
-        try ts.auth.createSession(&ts.qs, ts.db, tok, 7, now);
+        try ts.auth.createSession(ts.conn, tok, 7, now);
     }
 
     fn find(ts: *TestSessions, tok: [16]u8, now: i64) ?i64 {
-        return ts.auth.findSession(&ts.qs, ts.db, tok, now, true);
+        return ts.auth.findSession(ts.conn, tok, now, true);
     }
 
     fn int(ts: *TestSessions, sql: []const u8) !i64 {
-        const row = (try ts.db.conn.row(sql, .{})).?;
+        const row = (try ts.conn.raw.row(sql, .{})).?;
         defer row.deinit();
         return row.int(0);
     }
@@ -1279,7 +1216,7 @@ test "sessions are stored and found by the token's SHA-256" {
     // SHA-256 of 16 bytes of 0xab, from Python's hashlib.
     var expected: [32]u8 = undefined;
     _ = try std.fmt.hexToBytes(&expected, "5a2cfe8ab935918525d44fd6fd87c70fc83b4f29d1a727672e1b48f380473fc1");
-    const row = (try ts.db.conn.row("SELECT token_hash FROM auth_user_sessions", .{})).?;
+    const row = (try ts.conn.raw.row("SELECT token_hash FROM auth_user_sessions", .{})).?;
     defer row.deinit();
     try std.testing.expectEqualSlices(u8, &expected, row.blob(0));
 }
@@ -1339,10 +1276,10 @@ test "last_seen moves at most once a day" {
     try std.testing.expectEqual(t0, try ts.int("SELECT last_seen FROM auth_user_sessions"));
     // A request that read last_seen before this one moved it writes nothing.
     const hash = hashToken(TestSessions.token);
-    try ts.qs.touch_session.run(@src(), ts.db, .{ .now = t0 + day + 5, .hash = zqlite.blob(&hash), .touch_cutoff = t0 + 5 });
-    try ts.qs.touch_session.run(@src(), ts.db, .{ .now = t0 + day, .hash = zqlite.blob(&hash), .touch_cutoff = t0 });
+    try Query.run(.touch_session, ts.conn, .{ .now = t0 + day + 5, .hash = zqlite.blob(&hash), .touch_cutoff = t0 + 5 });
+    try Query.run(.touch_session, ts.conn, .{ .now = t0 + day, .hash = zqlite.blob(&hash), .touch_cutoff = t0 });
     try std.testing.expectEqual(t0 + day + 5, try ts.int("SELECT last_seen FROM auth_user_sessions"));
-    try ts.db.conn.exec("UPDATE auth_user_sessions SET last_seen = ?", .{t0});
+    try ts.conn.raw.exec("UPDATE auth_user_sessions SET last_seen = ?", .{t0});
     try std.testing.expectEqual(7, ts.find(TestSessions.token, t0 + day));
     try std.testing.expectEqual(t0 + day, try ts.int("SELECT last_seen FROM auth_user_sessions"));
     try std.testing.expectEqual(7, ts.find(TestSessions.token, t0 + 2 * day - 1));
@@ -1378,29 +1315,29 @@ test "init rejects session lifetimes it can't honour" {
     var auth: Auth = undefined;
     var cfg: Config = .{ .app_name = "t", .origin = "https://x", .rp_id = "x" };
     cfg.session_idle_timeout = .fromSeconds(std.time.s_per_day);
-    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, std.testing.io));
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, undefined, std.testing.io));
     // The cutoffs use whole seconds, so this is still exactly a day.
     cfg.session_idle_timeout = .fromNanoseconds(std.time.ns_per_day + std.time.ns_per_s - 1);
-    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, std.testing.io));
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, undefined, std.testing.io));
     cfg.session_idle_timeout = .fromSeconds(std.time.s_per_day + 1);
-    try auth.init(cfg, std.testing.io);
+    try auth.init(cfg, undefined, std.testing.io);
     cfg.session_max_age = .fromSeconds(0);
-    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, std.testing.io));
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, undefined, std.testing.io));
     cfg.session_max_age = .fromSeconds(std.math.maxInt(u32) + 1);
-    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, std.testing.io));
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, undefined, std.testing.io));
     cfg.session_max_age = .max;
-    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, std.testing.io));
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, undefined, std.testing.io));
     cfg.session_max_age = .fromSeconds(std.math.maxInt(u32));
-    try auth.init(cfg, std.testing.io);
+    try auth.init(cfg, undefined, std.testing.io);
     cfg.session_idle_timeout = .max;
-    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, std.testing.io));
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, undefined, std.testing.io));
     cfg.session_idle_timeout = .fromSeconds(std.math.maxInt(u32) + 1); // longer than the cap
-    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, std.testing.io));
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, undefined, std.testing.io));
 }
 
 test "a challenge verifies only with its own cookie, ceremony and key, until it expires" {
     var auth: Auth = undefined;
-    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x" }, std.testing.io);
+    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x" }, undefined, std.testing.io);
     var state: ChallengeState(.get) = @splat(7);
     const expiry: i64 = 1_700_000_000;
     std.mem.writeInt(i64, state[16..24], expiry, .big);
@@ -1426,13 +1363,13 @@ test "a challenge verifies only with its own cookie, ceremony and key, until it 
     try std.testing.expect(!auth.checkChallenge(.get, extended, challenge, expiry));
 
     var other: Auth = undefined;
-    try other.init(auth.config, std.testing.io);
+    try other.init(auth.config, undefined, std.testing.io);
     try std.testing.expect(!other.checkChallenge(.get, state, challenge, expiry - 1));
 }
 
 test "challenge cookie fits its buffer and clears with the same attributes" {
     var auth: Auth = undefined;
-    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x" }, std.testing.io);
+    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x" }, undefined, std.testing.io);
     var buf: [challenge_cookie_buf_len]u8 = undefined;
     const value: [challengeStateB64Len(.create)]u8 = @splat('A');
     try std.testing.expectEqualStrings(
@@ -1446,73 +1383,59 @@ test "challenge cookie fits its buffer and clears with the same attributes" {
 }
 
 test "closed registration answers 403 on both endpoints, after the Expect check" {
-    // Neither handler reaches the database when registration is closed.
-    const NoPool = struct {
-        const Slot = struct { qs: struct { auth: Queries }, db: Database };
-        fn acquire(_: *@This(), _: Io) Io.Cancelable!*Slot {
-            unreachable;
-        }
-        fn release(_: *@This(), _: Io, _: *Slot) void {
-            unreachable;
-        }
-    };
+    // Neither handler reaches the database when registration is closed, so
+    // there is no pool.
     var auth: Auth = undefined;
-    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x", .allow_registration = false }, std.testing.io);
-    var pool: NoPool = .{};
-    const ctx: Ctx(NoPool, .auth) = .{ .auth = &auth, .pool = &pool };
+    try auth.init(.{ .app_name = "t", .origin = "https://x", .rp_id = "x", .allow_registration = false }, undefined, std.testing.io);
 
     const get = "GET /auth/register-challenge HTTP/1.1\r\nHost: x\r\n";
     const post = "POST /auth/register HTTP/1.1\r\nHost: x\r\nOrigin: https://x\r\nContent-Type: application/json\r\nContent-Length: 2\r\n";
-    try expectStatus(ctx, @TypeOf(ctx).handleRegisterChallenge, get ++ "\r\n", "403");
-    try expectStatus(ctx, @TypeOf(ctx).handleRegister, post ++ "\r\n{}", "403");
-    try expectStatus(ctx, @TypeOf(ctx).handleRegisterChallenge, get ++ "Expect: nope\r\n\r\n", "417");
-    try expectStatus(ctx, @TypeOf(ctx).handleRegister, post ++ "Expect: nope\r\n\r\n{}", "417");
+    try expectStatus(&auth, handleRegisterChallenge, get ++ "\r\n", "403");
+    try expectStatus(&auth, handleRegister, post ++ "\r\n{}", "403");
+    try expectStatus(&auth, handleRegisterChallenge, get ++ "Expect: nope\r\n\r\n", "417");
+    try expectStatus(&auth, handleRegister, post ++ "Expect: nope\r\n\r\n{}", "417");
 }
 
 /// Runs `handler` on the raw request `raw` and checks the response status.
-fn expectStatus(ctx: anytype, comptime handler: anytype, raw: []const u8, comptime status: []const u8) !void {
+fn expectStatus(auth: *Auth, comptime handler: anytype, raw: []const u8, comptime status: []const u8) !void {
     var in: Io.Reader = .fixed(raw);
     var out_buf: [1024]u8 = undefined;
     var out: Io.Writer = .fixed(&out_buf);
     var http_server = std.http.Server.init(&in, &out);
     var request = try http_server.receiveHead();
-    try handler(ctx, &request, std.testing.io);
+    try handler(auth, &request, std.testing.io);
     try std.testing.expectStringStartsWith(out.buffered(), "HTTP/1.1 " ++ status ++ " ");
 }
 
 /// Drives the real handlers against a one-connection in-memory pool.
 const TestHandlers = struct {
     auth: Auth,
-    pool: *Pool,
+    pool: *database.Pool,
 
-    const Pool = Database.Pool(Database.tables, struct { auth: Queries });
     const origin = "https://x";
 
     fn init(th: *TestHandlers, cfg: Config) !void {
-        try th.auth.init(cfg, std.testing.io);
-        th.pool = try Pool.init(.{ .size = 1, .path = ":memory:", .gpa = std.testing.allocator });
+        th.pool = try database.Pool.init(database.tables, enum {}, .{ .size = 1, .path = ":memory:", .gpa = std.testing.allocator });
+        errdefer th.pool.deinit();
+        try th.auth.init(cfg, th.pool, std.testing.io);
     }
 
     fn deinit(th: *TestHandlers) void {
         th.pool.deinit();
     }
 
-    fn ctx(th: *TestHandlers) Ctx(Pool, .auth) {
-        return .{ .auth = &th.auth, .pool = th.pool };
-    }
-
     /// Signs `user` in and returns the session cookie's value.
     fn signIn(th: *TestHandlers, user: i64, token: [16]u8) ![32]u8 {
-        const slot = try th.pool.acquire(std.testing.io);
-        defer th.pool.release(std.testing.io, slot);
-        try th.auth.createSession(&slot.qs.auth, slot.db, token, user, Io.Timestamp.now(std.testing.io, .real).toSeconds());
+        const conn = try th.pool.acquire(std.testing.io);
+        defer th.pool.release(std.testing.io, conn);
+        try th.auth.createSession(conn, token, user, Io.Timestamp.now(std.testing.io, .real).toSeconds());
         return std.fmt.bytesToHex(token, .lower);
     }
 
     fn int(th: *TestHandlers, sql: [:0]const u8) !i64 {
-        const slot = try th.pool.acquire(std.testing.io);
-        defer th.pool.release(std.testing.io, slot);
-        const row = (try slot.db.conn.row(sql, .{})).?;
+        const conn = try th.pool.acquire(std.testing.io);
+        defer th.pool.release(std.testing.io, conn);
+        const row = (try conn.raw.row(sql, .{})).?;
         defer row.deinit();
         return row.int(0);
     }
@@ -1562,7 +1485,7 @@ const TestHandlers = struct {
         var out: Io.Writer = .fixed(out_buf);
         var http_server = std.http.Server.init(&in, &out);
         var request = try http_server.receiveHead();
-        try th.ctx().handleRegister(&request, std.testing.io);
+        try th.auth.handleRegister(&request, std.testing.io);
         return out.buffered();
     }
 
@@ -1584,7 +1507,7 @@ const TestHandlers = struct {
         var out: Io.Writer = .fixed(out_buf);
         var http_server = std.http.Server.init(&in, &out);
         var request = try http_server.receiveHead();
-        try th.ctx().handleRegisterChallenge(&request, std.testing.io);
+        try th.auth.handleRegisterChallenge(&request, std.testing.io);
         return out.buffered();
     }
 
@@ -1601,9 +1524,9 @@ const TestHandlers = struct {
     }
 
     fn exec(th: *TestHandlers, sql: [:0]const u8) !void {
-        const slot = try th.pool.acquire(std.testing.io);
-        defer th.pool.release(std.testing.io, slot);
-        try slot.db.conn.execNoArgs(sql);
+        const conn = try th.pool.acquire(std.testing.io);
+        defer th.pool.release(std.testing.io, conn);
+        try conn.exec(sql);
     }
 };
 

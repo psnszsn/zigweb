@@ -58,9 +58,9 @@ pub const filters_spec: []const Table.FilterSpec = &.{
     },
 };
 
-const NotesQuery = Queries.get_type(.notes_list_filtered);
+const NoteRow = database.Row(Q.spec(.notes_list_filtered));
 
-const PageArg = struct { qp: QueryParams, slot: *Pool.Slot };
+const PageArg = struct { qp: QueryParams, conn: *database.Conn };
 
 fn page(h: Html, arg: PageArg) !void {
     {
@@ -97,7 +97,7 @@ fn page(h: Html, arg: PageArg) !void {
         }
     }
 
-    try renderTableRegion(h, arg.slot, arg.qp);
+    try renderTableRegion(h, arg.conn, arg.qp);
 }
 
 const notes_columns: []const Table.ColumnSpec = &.{
@@ -108,7 +108,7 @@ const notes_columns: []const Table.ColumnSpec = &.{
     .{ .name = "id", .header = "" },
 };
 
-fn notesValueCell(row: NotesQuery.Row, field: std.meta.FieldEnum(NotesQuery.Cols), w: *std.Io.Writer) anyerror!void {
+fn notesValueCell(row: NoteRow, field: std.meta.FieldEnum(NoteRow.Cols), w: *std.Io.Writer) anyerror!void {
     switch (field) {
         .content => try w.writeAll(row.textNoDupe(.content)),
         .status => try w.writeAll(row.textNoDupe(.status)),
@@ -124,7 +124,7 @@ fn notesValueCell(row: NotesQuery.Row, field: std.meta.FieldEnum(NotesQuery.Cols
     }
 }
 
-fn renderNotesCell(row: NotesQuery.Row, field: std.meta.FieldEnum(NotesQuery.Cols), h: *zigweb.Html) anyerror!void {
+fn renderNotesCell(row: NoteRow, field: std.meta.FieldEnum(NoteRow.Cols), h: *zigweb.Html) anyerror!void {
     switch (field) {
         .content => try h.text(row.textNoDupe(.content)),
         .status => {
@@ -161,7 +161,7 @@ fn renderNotesCell(row: NotesQuery.Row, field: std.meta.FieldEnum(NotesQuery.Col
 }
 
 /// Render only the swap-target region (`#notes-table`).
-pub fn renderTableRegion(h: Html, slot: *Pool.Slot, qp: QueryParams) !void {
+pub fn renderTableRegion(h: Html, conn: *database.Conn, qp: QueryParams) !void {
     const user = h.session orelse return;
     const offset: i64 = @intCast((qp.page - 1) * qp.size);
     const limit: i64 = @intCast(qp.size);
@@ -169,7 +169,7 @@ pub fn renderTableRegion(h: Html, slot: *Pool.Slot, qp: QueryParams) !void {
     var status_buf: [128]u8 = undefined;
     const status_json = Table.choiceToJsonArray(&status_buf, qp.status);
 
-    var rows = slot.qs.app.notes_list_filtered.run(@src(), slot.db, .{
+    var rows = Q.run(.notes_list_filtered, conn, .{
         .user = user,
         .status = status_json,
         .category = qp.category,
@@ -181,7 +181,7 @@ pub fn renderTableRegion(h: Html, slot: *Pool.Slot, qp: QueryParams) !void {
     });
     defer rows.deinit();
 
-    const count_row = slot.qs.app.notes_count_filtered.run(@src(), slot.db, .{
+    const count_row = Q.run(.notes_count_filtered, conn, .{
         .user = user,
         .status = status_json,
         .category = qp.category,
@@ -194,7 +194,7 @@ pub fn renderTableRegion(h: Html, slot: *Pool.Slot, qp: QueryParams) !void {
 
     const filter_values = qp.filterValues();
 
-    const spec = Table.forRows(NotesQuery, renderNotesCell, null, notesValueCell, &rows, .{
+    const spec = Table.forRows(NoteRow, renderNotesCell, null, notesValueCell, &rows, .{
         .base_path = "/notes",
         .table_id = "notes-table",
         .filters_spec = filters_spec,
@@ -224,12 +224,12 @@ pub fn handle_request(
             if (std.mem.eql(u8, t.path, "/notes")) {
                 if (Table.isCsvExportRequest(t.query)) return handleExport(request, io, app, session);
                 if (zigweb.Table.isHxRequest(request)) return renderRegion(request, io, app, session, qp);
-                const slot = try app.pool.acquire(io);
-                defer app.pool.release(io, slot);
+                const conn = try app.pool.acquire(io);
+                defer app.pool.release(io, conn);
                 var resp: zigweb.server.Response = .{};
                 try resp.init(request, .{ .respond_options = zigweb.server.html_page_headers });
                 var h = resp.html();
-                try root.renderPageWith(PageArg, &h, page, .{ .qp = qp, .slot = slot }, session, io, app);
+                try root.renderPageWith(PageArg, &h, page, .{ .qp = qp, .conn = conn }, session, io, app);
                 h.assertBalanced();
                 return resp.end();
             }
@@ -251,9 +251,9 @@ pub fn handle_request(
                 const id_str = t.path["/notes/".len .. t.path.len - "/toggle".len];
                 const id = std.fmt.parseInt(i64, id_str, 10) catch return zigweb.server.notFound(request);
                 {
-                    const slot = try app.pool.acquire(io);
-                    defer app.pool.release(io, slot);
-                    try slot.qs.app.toggle_note_status.run(@src(), slot.db, .{ session, id });
+                    const conn = try app.pool.acquire(io);
+                    defer app.pool.release(io, conn);
+                    try Q.run(.toggle_note_status, conn, .{ session, id });
                 }
                 return renderRegion(request, io, app, session, qp);
             }
@@ -273,21 +273,21 @@ fn renderRegion(
     session: i64,
     qp: QueryParams,
 ) !void {
-    const slot = try app.pool.acquire(io);
-    defer app.pool.release(io, slot);
+    const conn = try app.pool.acquire(io);
+    defer app.pool.release(io, conn);
     var resp: zigweb.server.Response = .{};
     try resp.init(request, .{ .respond_options = zigweb.server.html_partial_headers });
     var inner = resp.html();
     const h: Html = .{ .inner = &inner, .app = app, .io = io, .session = session };
-    try renderTableRegion(h, slot, qp);
+    try renderTableRegion(h, conn, qp);
     inner.assertBalanced();
     try resp.end();
 }
 
 fn handleExport(request: *std.http.Server.Request, io: std.Io, app: *const App, session: i64) !void {
-    const slot = try app.pool.acquire(io);
-    defer app.pool.release(io, slot);
-    var rows = slot.qs.app.notes_list_filtered.run(@src(), slot.db, .{
+    const conn = try app.pool.acquire(io);
+    defer app.pool.release(io, conn);
+    var rows = Q.run(.notes_list_filtered, conn, .{
         .user = session,
         .status = null,
         .category = null,
@@ -299,7 +299,7 @@ fn handleExport(request: *std.http.Server.Request, io: std.Io, app: *const App, 
     });
     defer rows.deinit();
 
-    const table = Table.forRows(NotesQuery, renderNotesCell, null, notesValueCell, &rows, .{
+    const table = Table.forRows(NoteRow, renderNotesCell, null, notesValueCell, &rows, .{
         .base_path = "/notes",
         .table_id = "notes-table",
         .filters_spec = filters_spec,
@@ -364,9 +364,9 @@ fn handleAdd(request: *std.http.Server.Request, io: std.Io, app: *const App, ses
 
     const category: []const u8 = if (category_seen) category_w.buffered() else "general";
     {
-        const slot = try app.pool.acquire(io);
-        defer app.pool.release(io, slot);
-        try slot.qs.app.insert_note.run(@src(), slot.db, .{ session, content_w.buffered(), category });
+        const conn = try app.pool.acquire(io);
+        defer app.pool.release(io, conn);
+        try Q.run(.insert_note, conn, .{ session, content_w.buffered(), category });
     }
     try zigweb.server.redirect(request, "/notes");
 }
@@ -377,8 +377,8 @@ const root = @import("root.zig");
 const Html = root.Html;
 const main = @import("../main.zig");
 const App = main.App;
-const Pool = main.Pool;
 const Target = main.Target;
-const Queries = @import("../Queries.zig");
+const Q = @import("../queries.zig").Query;
+const database = zigweb.database;
 const Table = zigweb.Table;
 const query_parse = zigweb.query_parse;

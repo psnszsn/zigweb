@@ -36,7 +36,7 @@ pub fn build(b: *std.Build) void {
 
     // zig build test
     const migrate_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/Database/migrate_test.zig"),
+        .root_source_file = b.path("src/database/migrate_test.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -46,7 +46,7 @@ pub fn build(b: *std.Build) void {
     const run_migrate_tests = b.addRunArtifact(migrate_tests);
 
     const query_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/Database/query_test.zig"),
+        .root_source_file = b.path("src/database/query_test.zig"),
         .target = target,
         .optimize = optimize,
     });
