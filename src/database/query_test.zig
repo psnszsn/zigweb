@@ -593,6 +593,16 @@ const ShortQuery = enum {
     }
 };
 
+/// A `.returning` whose SQL lacks the RETURNING clause.
+const NoReturningQuery = enum {
+    one,
+    pub fn spec(comptime q: NoReturningQuery) database.Spec {
+        return switch (q) {
+            .one => .{ .sql = "INSERT INTO items (id) VALUES (1)", .kind = .returning },
+        };
+    }
+};
+
 fn expectInitFails(expected: anyerror, comptime Q: type) !void {
     const raw = try zqlite.open(":memory:", database.open_flags);
     defer raw.close();
@@ -610,6 +620,7 @@ test "conn init rejects SQL that isn't exactly one statement or lacks a declared
     try expectInitFails(error.MultipleStatements, MultiQuery);
     try expectInitFails(error.EmptyStatement, EmptyQuery);
     try expectInitFails(error.MissingColumns, ShortQuery);
+    try expectInitFails(error.NoColumns, NoReturningQuery);
 
     const raw = try zqlite.open(":memory:", database.open_flags);
     errdefer raw.close();

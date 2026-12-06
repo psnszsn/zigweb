@@ -223,6 +223,12 @@ fn prepare(conn: *Conn, comptime Q: type, comptime q: Q) !*c.sqlite3_stmt {
         logPrepareFailure("{s} declares {d} columns but returns {d}", .{ name, declared, returned });
         return error.MissingColumns;
     }
+    // Without columns a `.row` or `.returning` would run the statement and
+    // report no row, which reads as nothing having happened.
+    if (Q.spec(q).kind != .exec and returned == 0) {
+        logPrepareFailure("{s} is a .{t} query but returns no columns", .{ name, Q.spec(q).kind });
+        return error.NoColumns;
+    }
     return prepared;
 }
 
@@ -302,7 +308,7 @@ fn appIndex(comptime Q: type, comptime q: Q) usize {
 
 fn bind(comptime s: Spec, comptime name: []const u8, conn: *Conn, stmt: zqlite.Stmt, args: s.args) void {
     stmt.reset() catch conn.fatal(name);
-    switch (parameterMode(stmt)) {
+    switch (parameterMode(name, stmt)) {
         .positional => {
             if (!isTuple(s.args)) {
                 std.debug.panic("{s}: positional ? SQL parameters require tuple args", .{name});
@@ -346,7 +352,7 @@ fn sqliteStmtPtr(stmt: zqlite.Stmt) ?*c.sqlite3_stmt {
     return @ptrCast(stmt.stmt);
 }
 
-fn parameterMode(stmt: zqlite.Stmt) ParameterMode {
+fn parameterMode(comptime name: []const u8, stmt: zqlite.Stmt) ParameterMode {
     const count = c.sqlite3_bind_parameter_count(sqliteStmtPtr(stmt));
     var has_named = false;
     var has_positional = false;
@@ -360,13 +366,13 @@ fn parameterMode(stmt: zqlite.Stmt) ParameterMode {
         const param = std.mem.span(name_z);
         switch (param[0]) {
             ':' => has_named = true,
-            '@', '$' => std.debug.panic("only :name SQL parameters are supported, found {s}", .{param}),
+            '@', '$' => std.debug.panic("{s}: only :name SQL parameters are supported, found {s}", .{ name, param }),
             '?' => has_positional = true,
-            else => std.debug.panic("unsupported SQL parameter syntax: {s}", .{param}),
+            else => std.debug.panic("{s}: unsupported SQL parameter syntax: {s}", .{ name, param }),
         }
     }
     if (has_named and has_positional) {
-        std.debug.panic("cannot mix positional ? and named :name SQL parameters in one query", .{});
+        std.debug.panic("{s}: cannot mix positional ? and named :name SQL parameters in one query", .{name});
     }
     return if (has_named) .named else .positional;
 }
