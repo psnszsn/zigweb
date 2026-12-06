@@ -108,18 +108,43 @@ fn serveFileInner(request: *std.http.Server.Request, io: Io, dir: Io.Dir, path: 
     try body_writer.end();
 }
 
-/// Send a 303 See Other redirect.
-/// A request with neither Content-Length nor Transfer-Encoding has an empty
-/// body (RFC 9112 §6.3), but std.http.Server asserts one of them is set when
-/// it discards an unread POST body before responding. Call this before
-/// responding to a POST to record the empty body explicitly.
-pub fn normalizeEmptyBody(request: *std.http.Server.Request) void {
+/// Checks a request's body framing (RFC 9112 §6.3) and makes an absent body
+/// explicit. Call it before reading the body: it reads header strings.
+///
+/// Returns false for invalid framing, which the caller answers with
+/// `respondAndClose(.bad_request)`:
+/// - a Transfer-Encoding that doesn't end in chunked. std.http reports it as
+///   no framing at all, so its body would be parsed as the next request.
+/// - Transfer-Encoding together with Content-Length.
+///
+/// A request with neither header has an empty body. std.http.Server asserts
+/// that one of them is set when it discards an unread POST body before
+/// responding, so this records the empty body as `content_length = 0`.
+pub fn validateBodyFraming(request: *std.http.Server.Request) bool {
     const head = &request.head;
-    if (head.method.requestHasBody() and head.transfer_encoding == .none and head.content_length == null) {
-        head.content_length = 0;
+    var has_transfer_encoding = false;
+    var it = request.iterateHeaders();
+    while (it.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "transfer-encoding")) has_transfer_encoding = true;
     }
+    if (has_transfer_encoding) {
+        return head.transfer_encoding == .chunked and head.content_length == null;
+    }
+    if (head.method.requestHasBody() and head.content_length == null) head.content_length = 0;
+    return true;
 }
 
+/// Responds and ends the connection, even when the request body was fully
+/// read and the connection could otherwise serve another request.
+pub fn respondAndClose(request: *std.http.Server.Request, status: std.http.Status, body: []const u8) !void {
+    // A final status may replace `100 Continue` (RFC 9110 §10.1.1). Without
+    // this, respond() refuses to answer an unrecognized expectation at all.
+    request.head.expect = null;
+    try request.respond(body, .{ .status = status, .keep_alive = false });
+    request.server.reader.state = .closing;
+}
+
+/// Send a 303 See Other redirect.
 pub fn redirect(request: *std.http.Server.Request, location: []const u8) !void {
     try request.respond("", .{
         .status = .see_other,
@@ -172,4 +197,43 @@ pub fn sdNotify(path: []const u8) void {
     const msg = "READY=1";
     _ = posix.system.sendto(fd, msg.ptr, msg.len, 0, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
     log.info("Notified systemd (NOTIFY_SOCKET={s})", .{path});
+}
+
+fn testFraming(raw: []const u8) !struct { ok: bool, content_length: ?u64 } {
+    var in: std.Io.Reader = .fixed(raw);
+    var out_buf: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var srv = std.http.Server.init(&in, &out);
+    var request = try srv.receiveHead();
+    const ok = validateBodyFraming(&request);
+    return .{ .ok = ok, .content_length = request.head.content_length };
+}
+
+test "validateBodyFraming makes an unframed POST body explicitly empty" {
+    const r = try testFraming("POST / HTTP/1.1\r\nHost: x\r\n\r\n");
+    try std.testing.expect(r.ok);
+    try std.testing.expectEqual(@as(?u64, 0), r.content_length);
+}
+
+test "validateBodyFraming leaves framed and bodiless requests alone" {
+    const cl = try testFraming("POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
+    try std.testing.expect(cl.ok);
+    try std.testing.expectEqual(@as(?u64, 2), cl.content_length);
+
+    const chunked = try testFraming("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    try std.testing.expect(chunked.ok);
+    try std.testing.expectEqual(@as(?u64, null), chunked.content_length);
+
+    const get = try testFraming("GET / HTTP/1.1\r\n\r\n");
+    try std.testing.expect(get.ok);
+    try std.testing.expectEqual(@as(?u64, null), get.content_length);
+}
+
+test "validateBodyFraming rejects a Transfer-Encoding that std reads as unframed" {
+    try std.testing.expect(!(try testFraming("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n")).ok);
+    try std.testing.expect(!(try testFraming("POST / HTTP/1.1\r\nTransfer-Encoding: none\r\n\r\n")).ok);
+}
+
+test "validateBodyFraming rejects Transfer-Encoding with Content-Length" {
+    try std.testing.expect(!(try testFraming("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n")).ok);
 }
