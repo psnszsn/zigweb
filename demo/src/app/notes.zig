@@ -307,6 +307,10 @@ fn handleExport(request: *std.http.Server.Request, io: std.Io, app: *const App, 
     const too_many = blk: {
         const slot = try app.pool.acquire(io);
         defer app.pool.release(io, slot);
+        // One snapshot for the count and the rows, so a note added in
+        // between can't push the export past the limit unnoticed.
+        var snapshot = try slot.db.beginRead();
+        defer snapshot.end();
         const count_row = slot.qs.app.notes_count_filtered.run(@src(), slot.db, .{
             .credential = session,
             .status = null,
@@ -326,7 +330,7 @@ fn handleExport(request: *std.http.Server.Request, io: std.Io, app: *const App, 
             .q = null,
             .created_from = null,
             .created_to = null,
-            .limit = max_export_rows, // the count above can be stale by now
+            .limit = max_export_rows,
             .offset = 0,
         });
         defer rows.deinit();
