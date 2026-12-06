@@ -128,6 +128,7 @@ fn serveRequest(request: *std.http.Server.Request, io: Io, web_dir: Io.Dir, app:
     if (!zigweb.server.validateBodyFraming(request)) {
         return zigweb.server.respondAndClose(request, .bad_request, "Invalid body framing");
     }
+    if (!try zigweb.server.checkExpect(request)) return;
     const auth_ctx: zigweb.Auth.Ctx = .{ .auth = app.auth, .db = app.db.*, .qs = app.auth_qs };
 
     // ── Public routes ────────────────────────────────────────────────

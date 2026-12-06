@@ -108,30 +108,88 @@ fn serveFileInner(request: *std.http.Server.Request, io: Io, dir: Io.Dir, path: 
     try body_writer.end();
 }
 
-/// Checks a request's body framing (RFC 9112 §6.3) and makes an absent body
-/// explicit. Call it before reading the body: it reads header strings.
+/// Checks a request's body framing (RFC 9112 §6) and makes an absent body
+/// explicit. std.http's parser is lenient here, and any framing it reads
+/// differently from a proxy in front, or reads but then doesn't consume, can
+/// turn a body into a second request. Call it before reading the body: it
+/// reads header strings.
 ///
-/// Returns false for invalid framing, which the caller answers with
-/// `respondAndClose(.bad_request)`:
-/// - a Transfer-Encoding that doesn't end in chunked. std.http reports it as
-///   no framing at all, so its body would be parsed as the next request.
-/// - Transfer-Encoding together with Content-Length.
+/// Returns false, to be answered with `respondAndClose(.bad_request)`, for:
+/// - whitespace between a header name and its colon (RFC 9112 §5.1);
+/// - a Content-Length that isn't plain decimal digits (std accepts `+` and `_`);
+/// - Transfer-Encoding codings that don't end in exactly one `chunked`, across
+///   all header lines (std reads e.g. `gzip` alone as unframed);
+/// - Transfer-Encoding together with Content-Length;
+/// - a body on GET, HEAD, DELETE and the other methods std.http never reads a
+///   body for. It leaves those bytes on the connection.
 ///
-/// A request with neither header has an empty body. std.http.Server asserts
-/// that one of them is set when it discards an unread POST body before
+/// A POST-like request with neither header has an empty body. std.http.Server
+/// asserts that one of them is set when it discards an unread body before
 /// responding, so this records the empty body as `content_length = 0`.
 pub fn validateBodyFraming(request: *std.http.Server.Request) bool {
     const head = &request.head;
     var has_transfer_encoding = false;
+    var chunked_count: usize = 0;
+    var last_coding_chunked = false;
     var it = request.iterateHeaders();
     while (it.next()) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, "transfer-encoding")) has_transfer_encoding = true;
+        if (std.mem.indexOfAny(u8, header.name, " \t") != null) return false;
+        if (std.ascii.eqlIgnoreCase(header.name, "transfer-encoding")) {
+            has_transfer_encoding = true;
+            var codings = std.mem.splitScalar(u8, header.value, ',');
+            while (codings.next()) |raw| {
+                const coding = std.mem.trim(u8, raw, " \t");
+                if (coding.len == 0) continue;
+                last_coding_chunked = std.ascii.eqlIgnoreCase(coding, "chunked");
+                if (last_coding_chunked) chunked_count += 1;
+            }
+        } else if (std.ascii.eqlIgnoreCase(header.name, "content-length")) {
+            if (header.value.len == 0) return false;
+            for (header.value) |c| if (!std.ascii.isDigit(c)) return false;
+        }
+    }
+
+    if (!head.method.requestHasBody()) {
+        return !has_transfer_encoding and (head.content_length orelse 0) == 0;
     }
     if (has_transfer_encoding) {
-        return head.transfer_encoding == .chunked and head.content_length == null;
+        return chunked_count == 1 and last_coding_chunked and head.content_length == null;
     }
-    if (head.method.requestHasBody() and head.content_length == null) head.content_length = 0;
+    if (head.content_length == null) head.content_length = 0;
     return true;
+}
+
+/// Answers an unsupported `Expect` with 417, so handlers can check it before
+/// any side effect. respond() would otherwise drop the connection without
+/// any response. Every `Expect` line counts: std.http keeps only the last.
+/// The one supported expectation, 100-continue, is matched case-insensitively
+/// (std.http compares it byte for byte) and normalized for readerExpectContinue.
+/// Returns false after responding. Call it before reading the body.
+pub fn checkExpect(request: *std.http.Server.Request) !bool {
+    var any = false;
+    var supported = true;
+    var it = request.iterateHeaders();
+    while (it.next()) |header| {
+        if (!std.ascii.eqlIgnoreCase(header.name, "expect")) continue;
+        any = true;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, header.value, " \t"), "100-continue")) supported = false;
+    }
+    if (!any) return true;
+    if (supported) {
+        request.head.expect = "100-continue";
+        return true;
+    }
+    try respondAndClose(request, .expectation_failed, "Unsupported Expect header");
+    return false;
+}
+
+/// True when the request declares a body that hasn't been read. A response
+/// that keeps the connection alive must first drain that body, and std.http
+/// asserts when the client ends it early.
+fn hasUnreadBody(request: *const std.http.Server.Request) bool {
+    const head = request.head;
+    return request.server.reader.state == .received_head and head.method.requestHasBody() and
+        (head.transfer_encoding != .none or (head.content_length orelse 0) > 0);
 }
 
 /// Responds and ends the connection, even when the request body was fully
@@ -148,6 +206,7 @@ pub fn respondAndClose(request: *std.http.Server.Request, status: std.http.Statu
 pub fn redirect(request: *std.http.Server.Request, location: []const u8) !void {
     try request.respond("", .{
         .status = .see_other,
+        .keep_alive = !hasUnreadBody(request),
         .extra_headers = &.{
             .{ .name = "location", .value = location },
         },
@@ -158,6 +217,7 @@ pub fn redirect(request: *std.http.Server.Request, location: []const u8) !void {
 pub fn notFound(request: *std.http.Server.Request) !void {
     try request.respond("Not Found", .{
         .status = .not_found,
+        .keep_alive = !hasUnreadBody(request),
         .extra_headers = &.{
             .{ .name = "content-type", .value = "text/plain" },
         },
@@ -232,6 +292,22 @@ test "validateBodyFraming leaves framed and bodiless requests alone" {
 test "validateBodyFraming rejects a Transfer-Encoding that std reads as unframed" {
     try std.testing.expect(!(try testFraming("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n")).ok);
     try std.testing.expect(!(try testFraming("POST / HTTP/1.1\r\nTransfer-Encoding: none\r\n\r\n")).ok);
+}
+
+test "validateBodyFraming rejects a body on methods std.http never reads one for" {
+    try std.testing.expect(!(try testFraming("GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\n")).ok);
+    try std.testing.expect(!(try testFraming("DELETE / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")).ok);
+    try std.testing.expect((try testFraming("GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n")).ok);
+}
+
+test "validateBodyFraming requires chunked once and last across Transfer-Encoding lines" {
+    try std.testing.expect(!(try testFraming("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n")).ok);
+    try std.testing.expect((try testFraming("POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n")).ok);
+}
+
+test "validateBodyFraming rejects lenient Content-Length spellings" {
+    try std.testing.expect(!(try testFraming("POST / HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}")).ok);
+    try std.testing.expect(!(try testFraming("POST / HTTP/1.1\r\nContent-Length: 0_2\r\n\r\n{}")).ok);
 }
 
 test "validateBodyFraming rejects Transfer-Encoding with Content-Length" {

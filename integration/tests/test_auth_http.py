@@ -227,6 +227,64 @@ def test_non_chunked_transfer_encoding_is_not_smuggled():
     assert_alive()
 
 
+def test_body_on_bodiless_method_is_not_smuggled():
+    # std.http never reads a body on GET/HEAD/DELETE; it must not run as a request.
+    smuggled = f"GET /auth/login-challenge HTTP/1.1\r\nHost: {_url.netloc}\r\n\r\n"
+    for method, path in (("GET", "/auth/register-challenge"), ("GET", "/"), ("DELETE", "/notes")):
+        raw = (
+            f"{method} {path} HTTP/1.1\r\nHost: {_url.netloc}\r\n"
+            f"Content-Length: {len(smuggled)}\r\n\r\n{smuggled}"
+        ).encode()
+        assert status_lines(raw_exchange(raw)) == [b"HTTP/1.1 400 Bad Request"], (method, path)
+    assert_alive()
+
+
+def test_lenient_framing_spellings_are_rejected():
+    host = f"Host: {_url.netloc}\r\nOrigin: {BASE_URL}\r\nContent-Type: application/json\r\n"
+    for framing, body in (
+        ("Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n", "2\r\n{}\r\n0\r\n\r\n"),
+        ("Content-Length: +2\r\n", "{}"),
+        ("Content-Length: 0_2\r\n", "{}"),
+        ("Transfer-Encoding : chunked\r\n", "2\r\n{}\r\n0\r\n\r\n"),
+    ):
+        raw = f"POST /auth/login HTTP/1.1\r\n{host}{framing}\r\n{body}".encode()
+        assert status_lines(raw_exchange(raw)) == [b"HTTP/1.1 400 Bad Request"], framing
+    assert_alive()
+
+
+def test_any_unsupported_expect_line_is_rejected():
+    # std.http keeps only the last Expect line; an earlier one still counts.
+    raw = (
+        f"GET /auth/login-challenge HTTP/1.1\r\nHost: {_url.netloc}\r\n"
+        "Expect: something-else\r\nExpect: 100-continue\r\n\r\n"
+    ).encode()
+    assert status_lines(raw_exchange(raw)) == [b"HTTP/1.1 417 Expectation Failed"]
+    assert_alive()
+
+
+def send_truncated_body(path, origin=True):
+    """Declares a 100-byte body, sends 3 bytes, then ends the write side."""
+    with socket.create_connection((_url.hostname, _url.port), timeout=5) as sock:
+        origin_line = f"Origin: {BASE_URL}\r\n" if origin else ""
+        sock.sendall(
+            f"POST {path} HTTP/1.1\r\nHost: {_url.netloc}\r\n{origin_line}"
+            "Content-Length: 100\r\n\r\nabc".encode()
+        )
+        sock.shutdown(socket.SHUT_WR)
+        received = b""
+        while data := sock.recv(4096):
+            received += data
+        return received
+
+
+def test_truncated_body_on_unread_routes_does_not_crash():
+    # Logout and the unauthenticated redirect both answer without reading the
+    # body; draining a body that ends early used to trip a std.http assert.
+    assert status_lines(send_truncated_body("/auth/logout")) == [b"HTTP/1.1 303 See Other"]
+    assert status_lines(send_truncated_body("/notes/add", origin=False)) == [b"HTTP/1.1 303 See Other"]
+    assert_alive()
+
+
 def test_conflicting_framing_is_rejected():
     raw = (
         f"POST /auth/login HTTP/1.1\r\nHost: {_url.netloc}\r\nOrigin: {BASE_URL}\r\n"
