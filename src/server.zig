@@ -563,7 +563,9 @@ test "Connection gives each keep-alive request a fresh head deadline" {
     var recv_buf: [1024]u8 = undefined;
     var send_buf: [1024]u8 = undefined;
     var conn: Connection = undefined;
-    conn.init(io, s.server, .{ .head = .fromMilliseconds(200) }, &recv_buf, &send_buf);
+    // A zero body deadline: if receiveHead didn't reset the read deadline,
+    // reading the second head would fail at once.
+    conn.init(io, s.server, .{ .head = .fromMilliseconds(200), .body = .zero }, &recv_buf, &send_buf);
 
     var client_writer = s.client.writer(io, &.{});
     try client_writer.interface.writeAll("GET /1 HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -572,17 +574,32 @@ test "Connection gives each keep-alive request a fresh head deadline" {
     try io.sleep(.fromMilliseconds(300), .awake);
     try first.respond("ok", .{});
     try client_writer.interface.writeAll("GET /2 HTTP/1.1\r\nHost: x\r\n\r\n");
-    const second = try conn.receiveHead();
+    var second = try conn.receiveHead();
     try std.testing.expectEqualStrings("/2", second.head.target);
+    try second.respond("ok", .{});
+
+    // No third request: the head deadline caps the idle wait.
+    const start: Io.Clock.Timestamp = .now(io, .awake);
+    try std.testing.expectError(error.ReadFailed, conn.receiveHead());
+    try std.testing.expectEqual(@as(?Connection.Error, error.Timeout), conn.err);
+    const ms = testElapsedMs(io, start);
+    try std.testing.expect(ms >= 190 and ms < 2000);
 }
 
+/// Writes a mix of vectors and splats, then shuts down the send side so
+/// the client sees EOF whether or not every byte went out.
 fn testWriteMixed(conn: *Connection, big: []const u8) Io.Writer.Error!void {
+    defer conn.stream.shutdown(conn.io, .send) catch {};
     const w = &conn.writer;
+    // writeVecAll and writeSplatAll modify the slice array as they go.
+    var vec = [_][]const u8{ "", big, "tail" };
+    var splat = [_][]const u8{ "", "ab", "xyz" };
+    var no_splat = [_][]const u8{ "q", "never" };
     try w.writeAll("head");
-    try w.writeVecAll(@constCast(&[_][]const u8{ "", big, "tail" }));
+    try w.writeVecAll(&vec);
     try w.splatByteAll('z', 50_000);
-    try w.writeSplatAll(@constCast(&[_][]const u8{ "", "ab", "xyz" }), 7000);
-    try w.writeSplatAll(@constCast(&[_][]const u8{ "q", "never" }), 0);
+    try w.writeSplatAll(&splat, 7000);
+    try w.writeSplatAll(&no_splat, 0);
     try w.flush();
 }
 
@@ -620,10 +637,10 @@ test "Connection writes the exact bytes through its capped drain" {
         var writing = try io.concurrent(testWriteMixed, .{ &conn, big });
         defer _ = writing.cancel(io) catch {};
 
-        const got = try gpa.alloc(u8, expected.items.len);
+        var client_buf: [4096]u8 = undefined;
+        var client_reader = s.client.reader(io, &client_buf);
+        const got = try client_reader.interface.allocRemaining(gpa, .unlimited);
         defer gpa.free(got);
-        var client_reader = s.client.reader(io, &.{});
-        try client_reader.interface.readSliceAll(got);
         try writing.await(io);
         try std.testing.expectEqualSlices(u8, expected.items, got);
     }
