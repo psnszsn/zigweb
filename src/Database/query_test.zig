@@ -358,15 +358,19 @@ test "pool acquire waiting on a full pool can be canceled" {
     const pool = try Pool.init(.{ .size = 1, .path = ":memory:", .gpa = t.allocator });
     defer pool.deinit();
 
-    const held = try pool.acquire(t.io);
-    var waiter = t.io.concurrent(Pool.acquire, .{ pool, t.io }) catch |err| switch (err) {
-        error.ConcurrencyUnavailable => {
-            pool.release(t.io, held);
-            return error.SkipZigTest;
-        },
-    };
-    try t.expectError(error.Canceled, waiter.cancel(t.io));
-    pool.release(t.io, held);
+    {
+        const held = try pool.acquire(t.io);
+        defer pool.release(t.io, held);
+        var waiter = t.io.concurrent(Pool.acquire, .{ pool, t.io }) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => return error.SkipZigTest,
+        };
+        // Give the waiter time to block on the full pool rather than on the mutex.
+        try t.io.sleep(.fromMilliseconds(20), .awake);
+        if (waiter.cancel(t.io)) |slot| {
+            pool.release(t.io, slot);
+            return error.TestUnexpectedResult;
+        } else |err| try t.expectEqual(error.Canceled, err);
+    }
 
     // The canceled waiter took nothing: the slot is still there.
     const again = try pool.acquire(t.io);
