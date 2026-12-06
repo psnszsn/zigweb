@@ -342,6 +342,28 @@ test "pool hands each holder its own migrated connection and statements" {
     try t.expect(zqlite.c.sqlite3_db_handle(c.qs.items.count.stmt) == c.db.conn.conn);
 }
 
+test "pool lender lends a slot's statements for one field" {
+    const Pool = Database.Pool(PoolTables, struct { items: PoolQueries });
+    const pool = try Pool.init(.{ .size = 1, .path = ":memory:", .gpa = t.allocator });
+    defer pool.deinit();
+
+    const lender = pool.lender(.items);
+    {
+        const lease = try lender.acquire(t.io);
+        defer lender.release(t.io, lease);
+        const slot: *Pool.Slot = @ptrCast(@alignCast(lease.handle));
+        try t.expect(lease.qs == &slot.qs.items);
+        try t.expect(lease.db.conn.conn == slot.db.conn.conn);
+        try lease.qs.insert.run(@src(), lease.db, .{1});
+    }
+    // Released: the only slot can be taken again.
+    const slot = try pool.acquire(t.io);
+    defer pool.release(t.io, slot);
+    const row = slot.qs.items.count.run(@src(), slot.db, .{}).?;
+    defer row.deinit();
+    try t.expectEqual(@as(i64, 1), row.get(.n));
+}
+
 test "pool rejects configurations that can't share one database" {
     const Pool = Database.Pool(PoolTables, struct { items: PoolQueries });
     try t.expectError(error.InvalidPoolSize, Pool.init(.{ .size = 0, .path = "unused.db", .gpa = t.allocator }));

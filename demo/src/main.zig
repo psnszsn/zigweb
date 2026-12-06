@@ -13,30 +13,22 @@ const Queries = @import("Queries.zig");
 const log = std.log.scoped(.server);
 
 const Statements = struct { app: Queries, auth: zigweb.Auth.Queries };
-const Pool = Database.Pool(tables, Statements);
+pub const Pool = Database.Pool(tables, Statements);
 
-/// Shared by every connection.
-const Server = struct {
-    auth: *zigweb.Auth,
-    pool: *Pool,
-    etag: *const [18]u8,
-};
-
-/// What a request's handlers use: the shared state, plus the pooled
-/// connection and statements acquired for this request alone.
+/// Shared by every connection. Handlers take a pool slot only around their
+/// database work, never while reading a body or writing a response, so a
+/// slow client doesn't hold one.
 pub const App = struct {
     auth: *zigweb.Auth,
-    db: Database,
-    qs: *Queries,
-    auth_qs: *zigweb.Auth.Queries,
+    pool: *Pool,
     etag: *const [18]u8,
 };
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
-    // Each request holds one connection while it runs; more concurrent
-    // requests than this wait for one to be released.
+    // At most this many requests run database work at once; others wait
+    // for a connection to be released.
     const pool = try Pool.init(.{ .size = 8, .path = "demo.db", .gpa = init.gpa });
     defer pool.deinit();
 
@@ -61,7 +53,7 @@ pub fn main(init: std.process.Init) !void {
 
     var etag = zigweb.server.generateEtag(io);
 
-    const srv: Server = .{
+    const app: App = .{
         .auth = &auth,
         .pool = pool,
         .etag = &etag,
@@ -92,14 +84,14 @@ pub fn main(init: std.process.Init) !void {
             log.err("Failed to accept: {}", .{err});
             continue;
         };
-        g.concurrent(io, accept, .{ io, stream, web_dir, &srv }) catch {
+        g.concurrent(io, accept, .{ io, stream, web_dir, &app }) catch {
             log.warn("concurrency limit reached", .{});
             stream.close(io);
         };
     }
 }
 
-fn accept(io: Io, stream: net.Stream, web_dir: Io.Dir, srv: *const Server) void {
+fn accept(io: Io, stream: net.Stream, web_dir: Io.Dir, app: *const App) void {
     defer stream.close(io);
 
     var recv_buf: [8192]u8 = undefined;
@@ -113,7 +105,7 @@ fn accept(io: Io, stream: net.Stream, web_dir: Io.Dir, srv: *const Server) void 
             error.HttpConnectionClosing => return,
             else => return,
         };
-        serveRequest(&request, io, web_dir, srv) catch return;
+        serveRequest(&request, io, web_dir, app) catch return;
     }
 }
 
@@ -134,37 +126,28 @@ pub const Target = struct {
     }
 };
 
-fn serveRequest(request: *std.http.Server.Request, io: Io, web_dir: Io.Dir, srv: *const Server) !void {
+fn serveRequest(request: *std.http.Server.Request, io: Io, web_dir: Io.Dir, app: *const App) !void {
     const t = Target.parse(request.head.target);
     if (!try zigweb.server.checkExpect(request)) return;
 
     // ── Static files (no database) ───────────────────────────────────
     if (request.head.method == .GET) {
-        if (std.mem.eql(u8, t.path, "/style.css")) return zigweb.server.serveFile(request, io, web_dir, "style.css", "text/css; charset=utf-8", srv.etag);
-        if (std.mem.eql(u8, t.path, "/auth.js")) return zigweb.server.serveFile(request, io, web_dir, "auth.js", "application/javascript; charset=utf-8", srv.etag);
+        if (std.mem.eql(u8, t.path, "/style.css")) return zigweb.server.serveFile(request, io, web_dir, "style.css", "text/css; charset=utf-8", app.etag);
+        if (std.mem.eql(u8, t.path, "/auth.js")) return zigweb.server.serveFile(request, io, web_dir, "auth.js", "application/javascript; charset=utf-8", app.etag);
     }
 
-    const slot = try srv.pool.acquire(io);
-    defer srv.pool.release(io, slot);
-    const app: App = .{
-        .auth = srv.auth,
-        .db = slot.db,
-        .qs = &slot.qs.app,
-        .auth_qs = &slot.qs.auth,
-        .etag = srv.etag,
-    };
-    return route(request, io, t, &app);
+    return route(request, io, t, app);
 }
 
 fn route(request: *std.http.Server.Request, io: Io, t: Target, app: *const App) !void {
-    const auth_ctx: zigweb.Auth.Ctx = .{ .auth = app.auth, .db = app.db, .qs = app.auth_qs };
+    const auth_ctx: zigweb.Auth.Ctx = .{ .auth = app.auth, .db = app.pool.lender(.auth) };
 
     // ── Public routes ────────────────────────────────────────────────
     switch (request.head.method) {
         .GET => {
             if (std.mem.eql(u8, t.path, "/auth/register-challenge")) return auth_ctx.handleRegisterChallenge(request, io);
             if (std.mem.eql(u8, t.path, "/auth/login-challenge")) return auth_ctx.handleLoginChallenge(request, io);
-            if (std.mem.eql(u8, t.path, "/")) return servePage(request, home.home, auth_ctx.getSession(request), io, app);
+            if (std.mem.eql(u8, t.path, "/")) return servePage(request, home.home, try auth_ctx.getSession(request, io), io, app);
         },
         .POST => {
             if (std.mem.eql(u8, t.path, "/auth/register")) return auth_ctx.handleRegister(request, io);
@@ -175,7 +158,7 @@ fn route(request: *std.http.Server.Request, io: Io, t: Target, app: *const App) 
     }
 
     // ── Auth gate ────────────────────────────────────────────────────
-    const session = auth_ctx.getSession(request) orelse {
+    const session = try auth_ctx.getSession(request, io) orelse {
         return zigweb.server.redirect(request, "/");
     };
 

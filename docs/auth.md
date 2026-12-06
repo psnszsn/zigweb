@@ -43,19 +43,15 @@ curl -s http://localhost:8080/auth/register-challenge | python3 -c 'import json,
 `/auth/register` checks the client data (type, origin, challenge) and the authenticator data (RP ID hash, UP and AT flags, a credential ID of 1 to 1023 bytes), then extracts the ES256 COSE key. Attestation statements are not verified. A credential ID that is already registered is a `409`, not a server error:
 
 ```bash
-grep -n -A8 'qs.insert_credential.run' src/auth.zig
+grep -n -A4 'switch (inserted)' src/auth.zig
 ```
 
 ```output
-233:        qs.insert_credential.run(@src(), db, .{
-234-            zqlite.blob(cred_id_bytes),
-235-            zqlite.blob(&sec1),
-236-        }) catch |err| {
-237-            if (err == error.ConstraintUnique) return fail(request, .conflict, "Credential already registered");
-238-            log.err("insert credential failed: {s}", .{db.conn.lastError()});
-239-            return fail(request, .internal_server_error, "Internal Server Error");
-240-        };
-241-
+245:        switch (inserted) {
+246-            .ok => {},
+247-            .duplicate => return fail(request, .conflict, "Credential already registered"),
+248-            .failed => return fail(request, .internal_server_error, "Internal Server Error"),
+249-        }
 ```
 
 ## 2. Login
@@ -81,21 +77,21 @@ grep -n -A14 'Consumed only after the signature verifies' src/auth.zig
 ```
 
 ```output
-423:        // Consumed only after the signature verifies, so a failed attempt
-424-        // doesn't burn a valid challenge.
-425-        if (!auth.consumeChallengeLocked(challenge_raw, io)) {
-426-            return fail(request, .bad_request, "Unknown challenge");
-427-        }
-428-
-429-        var token: [16]u8 = undefined;
-430-        io.randomSecure(&token) catch |err| switch (err) {
-431-            error.Canceled => return error.Canceled,
-432-            error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
-433-        };
-434-
-435-        qs.insert_session.run(@src(), db, .{
-436-            zqlite.blob(&token),
-437-            cred_db_id,
+427:        // Consumed only after the signature verifies, so a failed attempt
+428-        // doesn't burn a valid challenge.
+429-        if (!auth.consumeChallengeLocked(challenge_raw, io)) {
+430-            return fail(request, .bad_request, "Unknown challenge");
+431-        }
+432-
+433-        var token: [16]u8 = undefined;
+434-        io.randomSecure(&token) catch |err| switch (err) {
+435-            error.Canceled => return error.Canceled,
+436-            error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
+437-        };
+438-
+439-        const session_ok = blk: {
+440-            const lease = try ctx.db.acquire(io);
+441-            defer ctx.db.release(io, lease);
 ```
 
 The session cookie is `HttpOnly; SameSite=Lax; Path=/`, plus `Secure` unless `secure_cookie = false`. With `cookie_domain` set it also carries `Domain=`, which shares the token with every matching subdomain. Combined with open registration, a subdomain gate that only checks for a session admits anyone who registers. Sessions do not yet expire on the server; they last until logout.
