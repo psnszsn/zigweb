@@ -20,8 +20,12 @@ pub fn Pool(comptime Tables: type, comptime Statements: type) type {
     return struct {
         const Self = @This();
 
-        zq: *zqlite.Pool,
         slots: []Slot,
+        /// `free[0..available]` are the slots not acquired.
+        free: []*Slot,
+        available: usize,
+        mutex: Io.Mutex = .init,
+        cond: Io.Condition = .init,
         gpa: std.mem.Allocator,
 
         pub const Slot = struct {
@@ -37,55 +41,66 @@ pub fn Pool(comptime Tables: type, comptime Statements: type) type {
             gpa: std.mem.Allocator,
         };
 
+        pub const InitError = error{
+            InvalidPoolSize,
+            /// `:memory:` and `""` open a separate database per connection.
+            PrivateDatabase,
+        };
+
         pub fn init(cfg: Config) !*Self {
-            // Read by `onFirstConnection`, which runs before `init` returns.
-            var gpa = cfg.gpa;
-            const zq = try zqlite.Pool.init(cfg.gpa, .{
-                .size = cfg.size,
-                .path = cfg.path.ptr,
-                .flags = Database.open_flags,
-                .on_first_connection = &onFirstConnection,
-                .on_first_connection_context = &gpa,
-                .on_connection = &onConnection,
-            });
-            errdefer zq.deinit();
+            if (cfg.size == 0) return error.InvalidPoolSize;
+            const private = cfg.path.len == 0 or std.mem.eql(u8, cfg.path, ":memory:");
+            if (private and cfg.size > 1) return error.PrivateDatabase;
 
             const slots = try cfg.gpa.alloc(Slot, cfg.size);
             errdefer cfg.gpa.free(slots);
-            for (zq.conns, slots) |conn, *slot| {
+            const free = try cfg.gpa.alloc(*Slot, cfg.size);
+            errdefer cfg.gpa.free(free);
+
+            var opened: usize = 0;
+            errdefer for (slots[0..opened]) |*slot| close(slot);
+            for (slots, free, 0..) |*slot, *f, i| {
+                const conn = try zqlite.open(cfg.path, Database.open_flags);
+                errdefer conn.close();
+                try Database.configure(conn);
+                if (i == 0) try Database.tables.migrate.migrateSchema(Tables, cfg.gpa, conn);
                 const db: Database = .{ .conn = conn };
                 slot.* = .{ .db = db, .qs = initStatements(db) };
+                f.* = slot;
+                opened += 1;
             }
-            errdefer for (slots) |*slot| deinitStatements(slot);
 
             const self = try cfg.gpa.create(Self);
-            self.* = .{ .zq = zq, .slots = slots, .gpa = cfg.gpa };
+            self.* = .{ .slots = slots, .free = free, .available = cfg.size, .gpa = cfg.gpa };
             return self;
         }
 
         /// Every slot must have been released.
         pub fn deinit(self: *Self) void {
-            for (self.slots) |*slot| deinitStatements(slot);
+            std.debug.assert(self.available == self.slots.len);
+            for (self.slots) |*slot| close(slot);
+            self.gpa.free(self.free);
             self.gpa.free(self.slots);
-            self.zq.deinit();
             self.gpa.destroy(self);
         }
 
         pub fn acquire(self: *Self, io: Io) Io.Cancelable!*Slot {
-            const conn = try self.zq.acquire(io);
-            // zqlite hands connections back in any order; find this one's
-            // statements. The pool is small, so a scan is cheap.
-            for (self.slots) |*slot| {
-                if (slot.db.conn.conn == conn.conn) return slot;
-            }
-            unreachable;
+            try self.mutex.lock(io);
+            defer self.mutex.unlock(io);
+            while (self.available == 0) try self.cond.wait(io, &self.mutex);
+            self.available -= 1;
+            return self.free[self.available];
         }
 
         /// In Debug builds, panics if the slot is still inside a transaction
         /// or has a cursor open: the next request would inherit it.
         pub fn release(self: *Self, io: Io, slot: *Slot) void {
             Database.debug_checks.assertIdle(slot.db.conn);
-            self.zq.release(io, slot.db.conn);
+            self.mutex.lockUncancelable(io);
+            self.free[self.available] = slot;
+            self.available += 1;
+            self.mutex.unlock(io);
+            self.cond.signal(io);
         }
 
         fn initStatements(db: Database) Statements {
@@ -97,22 +112,14 @@ pub fn Pool(comptime Tables: type, comptime Statements: type) type {
             return qs;
         }
 
-        fn deinitStatements(slot: *Slot) void {
+        /// Statements are finalized first: SQLite won't close a connection
+        /// that still has prepared statements.
+        fn close(slot: *Slot) void {
             const info = @typeInfo(Statements).@"struct";
             inline for (info.field_names, info.field_types) |name, Queries| {
                 slot.db.deinitQueries(Queries, &@field(slot.qs, name));
             }
-        }
-
-        fn onConnection(conn: zqlite.Conn, _: ?*anyopaque) anyerror!void {
-            try Database.configure(conn);
-        }
-
-        // zqlite runs this before `onConnection` on the first connection.
-        fn onFirstConnection(conn: zqlite.Conn, context: ?*anyopaque) anyerror!void {
-            const gpa: *const std.mem.Allocator = @ptrCast(@alignCast(context.?));
-            try Database.configure(conn);
-            try Database.tables.migrate.migrateSchema(Tables, gpa.*, conn);
+            slot.db.close();
         }
     };
 }

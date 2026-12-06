@@ -218,7 +218,7 @@ def test_concurrent_requests_never_cross_users(browser):
                 conn.request("GET", "/notes", headers={"Cookie": f"session={session}"})
                 resp = conn.getresponse()
                 body = resp.read().decode()
-            except OSError as err:
+            except Exception as err:  # any failure, not just OSError, must fail the test
                 with lock:
                     failures.append((name, repr(err)))
                 return
