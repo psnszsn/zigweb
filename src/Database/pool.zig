@@ -1,8 +1,9 @@
 //! A fixed set of connections to one database, each with its own prepared
 //! statements, so concurrent handlers never share a connection or a
-//! statement. Acquire a slot around a stretch of database work and release
-//! it before waiting on the client (reading a body, writing a response):
+//! statement. Acquire a slot around a stretch of database work, after
+//! reading the request body:
 //!
+//!     const note = try readBody(request);
 //!     {
 //!         const slot = try pool.acquire(io);
 //!         defer pool.release(io, slot);
@@ -10,10 +11,11 @@
 //!     }
 //!     try respond(...);
 //!
-//! `acquire` waits while every connection is in use, so a slot held across
-//! client I/O lets `size` slow clients stall every database route. To send
-//! rows, render them into memory while holding the slot and write after
-//! releasing it.
+//! `acquire` waits while every connection is in use, so a slot held while
+//! waiting on a slow client lets `size` such clients stall every database
+//! route. Rows stream to the client while the slot is held; the
+//! connection's write buffer and the kernel's send buffer absorb them, so
+//! only a large response to a client that stops reading keeps it waiting.
 const std = @import("std");
 const Io = std.Io;
 const zqlite = @import("zqlite");
