@@ -187,13 +187,14 @@ test "a connection whose deadline keeps moving stays open" {
 
     var w: Watchdog = .{};
     var entry: Entry = .{ .stream = p.conn };
-    w.watch(io, &entry, .fromMilliseconds(50));
+    w.watch(io, &entry, .fromMilliseconds(200));
     defer w.unwatch(io, &entry);
 
-    // Five ticks span 100ms, past the first 50ms deadline.
-    for (0..5) |_| {
+    // Fifteen ticks span 300ms, past the first 200ms deadline; each renewal
+    // still has 180ms of slack for a slow runner.
+    for (0..15) |_| {
         try io.sleep(.fromMilliseconds(20), .awake);
-        try w.extend(io, &entry, .fromMilliseconds(50));
+        try w.extend(io, &entry, .fromMilliseconds(200));
         try w.expire(io);
     }
     try t.expect(!entry.expired(io));
