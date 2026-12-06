@@ -296,6 +296,37 @@ def test_gate_does_not_invite_a_body_it_will_drop():
     assert_alive()
 
 
+def test_logout_does_not_invite_a_body_it_will_drop():
+    raw = (
+        f"POST /auth/logout HTTP/1.1\r\nHost: {_url.netloc}\r\nOrigin: {BASE_URL}\r\n"
+        "Content-Length: 5\r\nExpect: 100-continue\r\n\r\n"
+    ).encode()
+    assert status_lines(raw_exchange(raw)) == [b"HTTP/1.1 303 See Other"]
+    assert_alive()
+
+
+def test_closing_mid_upload_does_not_reset_the_client():
+    # A server that closes with unread input makes the kernel send RST, which
+    # can destroy the response before the client reads it. The server must
+    # keep discarding the upload until the client is done.
+    with socket.create_connection((_url.hostname, _url.port), timeout=5) as sock:
+        sock.sendall(
+            f"POST /notes/add HTTP/1.1\r\nHost: {_url.netloc}\r\n"
+            "Content-Length: 1000000\r\n\r\n".encode()
+        )
+        received = b""
+        while b"\r\n\r\n" not in received:
+            data = sock.recv(4096)
+            assert data, f"closed before the response: {received!r}"
+            received += data
+        assert status_lines(received) == [b"HTTP/1.1 303 See Other"]
+        sock.sendall(b"x" * 200_000)
+        sock.shutdown(socket.SHUT_WR)
+        while sock.recv(4096):
+            pass
+    assert_alive()
+
+
 def test_header_hidden_behind_bare_lf_is_rejected():
     smuggled = f"GET /auth/login-challenge HTTP/1.1\r\nHost: {_url.netloc}\r\n\r\n"
     raw = (
