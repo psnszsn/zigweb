@@ -30,12 +30,15 @@ pub const Config = struct {
     app_name: []const u8,
     origin: []const u8,
     rp_id: []const u8,
+    /// Treats every request as signed in as user 1, which must then exist
+    /// in `auth_users`.
     debug_bypass: bool = false,
     secure_cookie: bool = true,
-    /// When false, `handleRegisterChallenge` and `handleRegister` answer
-    /// 403, so no new credential can enroll. Registration is open by
-    /// default: anyone who can reach the endpoints gets a credential and
-    /// can log in.
+    /// When false, no new user can enroll: `handleRegisterChallenge` and
+    /// `handleRegister` answer 403 unless the caller is signed in, and a
+    /// signed-in caller can only add a passkey to their own account.
+    /// Registration is open by default: anyone who can reach the endpoints
+    /// gets an account and can log in.
     allow_registration: bool = true,
     /// When set, session cookies carry `Domain=<value>` so subdomains
     /// (e.g. a forward_auth-gated service) receive them too. Every matching
@@ -142,6 +145,9 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
             const auth = ctx.auth;
             if (!try server.checkExpect(request)) return;
             const token = parseSessionToken(request);
+            // `?add` asks for the signed-in user's account only, so a page
+            // whose session ended elsewhere doesn't create a new account.
+            const add = hasQueryFlag(request.head.target, "add");
 
             const Account = union(enum) { new, existing: UserHandle, corrupt };
             const account: Account = blk: {
@@ -152,7 +158,7 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
                 const user = auth.sessionUser(queries(slot), slot.db, token, now) orelse break :blk .new;
                 const row = queries(slot).select_user_handle.run(@src(), slot.db, .{user}) orelse break :blk .corrupt;
                 defer row.deinit();
-                const handle = row.textNoDupe(.handle);
+                const handle = row.blobNoDupe(.handle);
                 if (handle.len != user_handle_len) break :blk .corrupt;
                 break :blk .{ .existing = handle[0..user_handle_len].* };
             };
@@ -161,6 +167,7 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
                 .existing => |h| handle = h,
                 .corrupt => return fail(request, .internal_server_error, "Corrupted user"),
                 .new => {
+                    if (add) return fail(request, .unauthorized, "Not signed in");
                     if (!auth.config.allow_registration) return fail(request, .forbidden, "Registration closed");
                     io.randomSecure(&handle) catch |err| switch (err) {
                         error.Canceled => return error.Canceled,
@@ -206,9 +213,17 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
             // Read before the body, which invalidates header strings.
             const challenge_state = readChallengeState(request, .create);
             const token = parseSessionToken(request);
-            // Only a signed-in user can register with registration closed.
-            if (token == null and !auth.config.debug_bypass and !auth.config.allow_registration) {
-                return fail(request, .forbidden, "Registration closed");
+            // With registration closed, refuse anyone not signed in before
+            // reading the body. The transaction below checks again.
+            if (!auth.config.allow_registration) {
+                const signed_in = blk: {
+                    if (token == null and !auth.config.debug_bypass) break :blk false;
+                    const slot = try ctx.pool.acquire(io);
+                    defer ctx.pool.release(io, slot);
+                    const now = Io.Timestamp.now(io, .real).toSeconds();
+                    break :blk auth.sessionUser(queries(slot), slot.db, token, now) != null;
+                };
+                if (!signed_in) return fail(request, .forbidden, "Registration closed");
             }
             var read_buf: [4096]u8 = undefined;
             var body_buf: [4096]u8 = undefined;
@@ -327,11 +342,15 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
                 const slot = try ctx.pool.acquire(io);
                 defer ctx.pool.release(io, slot);
                 const qs = queries(slot);
+                var tx = slot.db.begin() catch {
+                    log.err("begin registration failed: {s}", .{slot.db.conn.lastError()});
+                    break :blk .failed;
+                };
+                defer tx.end();
+                // Inside the transaction, so a logout either commits first
+                // or waits for this registration.
                 const now = Io.Timestamp.now(io, .real).toSeconds();
                 const signed_in = auth.sessionUser(qs, slot.db, token, now);
-
-                var tx = slot.db.begin() catch break :blk .failed;
-                defer tx.end();
                 const existing: ?i64 = if (qs.select_user_by_handle.run(@src(), slot.db, .{zqlite.blob(handle)})) |row| id: {
                     defer row.deinit();
                     break :id row.get(.id);
@@ -712,6 +731,17 @@ fn sessionUser(auth: *const Auth, qs: *const Queries, db: Database, token: ?[16]
 
 /// Error responses close the connection. The request body may be unread, and
 /// draining an arbitrarily large one just to reuse the connection isn't worth it.
+/// Whether the query string of `target` holds `flag`, bare or with a value.
+fn hasQueryFlag(target: []const u8, flag: []const u8) bool {
+    const query = (std.mem.indexOfScalar(u8, target, '?') orelse return false) + 1;
+    var params = std.mem.splitScalar(u8, target[query..], '&');
+    while (params.next()) |param| {
+        const name = param[0 .. std.mem.indexOfScalar(u8, param, '=') orelse param.len];
+        if (std.mem.eql(u8, name, flag)) return true;
+    }
+    return false;
+}
+
 fn fail(request: *std.http.Server.Request, status: std.http.Status, msg: []const u8) !void {
     try server.respondAndClose(request, status, msg);
 }
@@ -1530,15 +1560,48 @@ const TestHandlers = struct {
         return out.buffered();
     }
 
-    fn expectRegister(th: *TestHandlers, handle: UserHandle, cred_id: [16]u8, session: ?[32]u8, comptime status: []const u8) !void {
+    /// Checks the status line and that the body ends with `message`.
+    fn expectRegister(th: *TestHandlers, handle: UserHandle, cred_id: [16]u8, session: ?[32]u8, comptime status: []const u8, comptime message: []const u8) !void {
         var out_buf: [1024]u8 = undefined;
-        const response = try th.register(handle, cred_id, session, &out_buf);
-        if (!std.mem.startsWith(u8, response, "HTTP/1.1 " ++ status)) {
-            std.debug.print("expected {s}, got:\n{s}\n", .{ status, response });
+        try expectResponse(try th.register(handle, cred_id, session, &out_buf), status, message);
+    }
+
+    /// GETs `target` (the register-challenge endpoint) with the session
+    /// cookie `session` if given.
+    fn challenge(th: *TestHandlers, comptime target: []const u8, session: ?[32]u8, out_buf: []u8) ![]const u8 {
+        var raw_buf: [256]u8 = undefined;
+        const raw = if (session) |sess|
+            try std.fmt.bufPrint(&raw_buf, "GET " ++ target ++ " HTTP/1.1\r\nHost: x\r\nCookie: session={s}\r\n\r\n", .{&sess})
+        else
+            "GET " ++ target ++ " HTTP/1.1\r\nHost: x\r\n\r\n";
+        var in: Io.Reader = .fixed(raw);
+        var out: Io.Writer = .fixed(out_buf);
+        var http_server = std.http.Server.init(&in, &out);
+        var request = try http_server.receiveHead();
+        try th.ctx().handleRegisterChallenge(&request, std.testing.io);
+        return out.buffered();
+    }
+
+    fn expectChallenge(th: *TestHandlers, comptime target: []const u8, session: ?[32]u8, comptime status: []const u8, comptime message: []const u8) !void {
+        var out_buf: [2048]u8 = undefined;
+        try expectResponse(try th.challenge(target, session, &out_buf), status, message);
+    }
+
+    fn expectResponse(response: []const u8, comptime status: []const u8, comptime message: []const u8) !void {
+        if (!std.mem.startsWith(u8, response, "HTTP/1.1 " ++ status) or !std.mem.endsWith(u8, response, message)) {
+            std.debug.print("expected {s} ... {s}, got:\n{s}\n", .{ status, message, response });
             return error.TestUnexpectedResult;
         }
     }
+
+    fn exec(th: *TestHandlers, sql: [:0]const u8) !void {
+        const slot = try th.pool.acquire(std.testing.io);
+        defer th.pool.release(std.testing.io, slot);
+        try slot.db.conn.execNoArgs(sql);
+    }
 };
+
+const registered = "{\"ok\":true}";
 
 test "a passkey joins the signed-in user named by its challenge, or creates one" {
     var th: TestHandlers = undefined;
@@ -1548,22 +1611,25 @@ test "a passkey joins the signed-in user named by its challenge, or creates one"
     const bob: UserHandle = @splat(0xb0);
 
     // Signed out with a fresh handle: a new user.
-    try th.expectRegister(alice, @splat(1), null, "200");
-    try th.expectRegister(bob, @splat(2), null, "200");
+    try th.expectRegister(alice, @splat(1), null, "200", registered);
+    try th.expectRegister(bob, @splat(2), null, "200", registered);
     try std.testing.expectEqual(2, try th.int("SELECT count(*) FROM auth_users"));
     const alice_id = try th.int("SELECT user FROM auth_credentials WHERE cred_id = X'01010101010101010101010101010101'");
 
     // Alice's handle again: only Alice may add to her account.
-    try th.expectRegister(alice, @splat(3), null, "403 Forbidden");
+    try th.expectRegister(alice, @splat(3), null, "403", "Not signed in as this user");
     const as_bob = try th.signIn(alice_id + 1, @splat(0xbb));
-    try th.expectRegister(alice, @splat(3), as_bob, "403 Forbidden");
+    try th.expectRegister(alice, @splat(3), as_bob, "403", "Not signed in as this user");
     const as_alice = try th.signIn(alice_id, @splat(0xaa));
-    try th.expectRegister(alice, @splat(3), as_alice, "200");
+    try th.expectRegister(alice, @splat(3), as_alice, "200", registered);
 
     try std.testing.expectEqual(2, try th.int("SELECT count(*) FROM auth_users"));
     try std.testing.expectEqual(alice_id, try th.int("SELECT user FROM auth_credentials WHERE cred_id = X'03030303030303030303030303030303'"));
-    // A credential registers once, whoever asks.
-    try th.expectRegister(alice, @splat(3), as_alice, "409 Conflict");
+    // A credential registers once, whoever asks, and a refused one leaves
+    // no new user behind.
+    try th.expectRegister(alice, @splat(3), as_alice, "409", "Credential already registered");
+    try th.expectRegister(@splat(0xc0), @splat(3), null, "409", "Credential already registered");
+    try std.testing.expectEqual(2, try th.int("SELECT count(*) FROM auth_users"));
 }
 
 test "with registration closed, signed-in users still add passkeys" {
@@ -1571,13 +1637,49 @@ test "with registration closed, signed-in users still add passkeys" {
     try th.init(.{ .app_name = "t", .origin = TestHandlers.origin, .rp_id = "x", .secure_cookie = false });
     defer th.deinit();
     const alice: UserHandle = @splat(0xa1);
-    try th.expectRegister(alice, @splat(1), null, "200");
+    try th.expectRegister(alice, @splat(1), null, "200", registered);
     const as_alice = try th.signIn(1, @splat(0xaa));
+    const expired = std.fmt.bytesToHex(@as([16]u8, @splat(0xee)), .lower);
 
     th.auth.config.allow_registration = false;
-    try th.expectRegister(@splat(0xc0), @splat(2), null, "403 Forbidden");
-    try th.expectRegister(@splat(0xc0), @splat(2), as_alice, "403 Forbidden");
-    try th.expectRegister(alice, @splat(2), as_alice, "200");
+    try th.expectRegister(@splat(0xc0), @splat(2), null, "403", "Registration closed");
+    // An unknown session is refused before the body, like none at all.
+    try th.expectRegister(alice, @splat(2), expired, "403", "Registration closed");
+    try th.expectRegister(@splat(0xc0), @splat(2), as_alice, "403", "Registration closed");
+    try th.expectRegister(alice, @splat(2), as_alice, "200", registered);
     try std.testing.expectEqual(1, try th.int("SELECT count(*) FROM auth_users"));
     try std.testing.expectEqual(2, try th.int("SELECT count(*) FROM auth_credentials WHERE user = 1"));
+}
+
+test "the creation options carry the signed-in user's handle" {
+    var th: TestHandlers = undefined;
+    try th.init(.{ .app_name = "t", .origin = TestHandlers.origin, .rp_id = "x", .secure_cookie = false });
+    defer th.deinit();
+    try th.exec("INSERT INTO auth_users (id, handle) VALUES (1, zeroblob(64)), (2, X'00')");
+    const as_alice = try th.signIn(1, @splat(0xaa));
+    const as_corrupt = try th.signIn(2, @splat(0xcc));
+    const alice_id = "\"user\":{\"id\":\"" ++ @as([86]u8, @splat('A')) ++ "\"";
+
+    var out_buf: [2048]u8 = undefined;
+    for ([_]bool{ true, false }) |open| {
+        th.auth.config.allow_registration = open;
+        const signed_in = try th.challenge("/auth/register-challenge?add", as_alice, &out_buf);
+        try std.testing.expect(std.mem.startsWith(u8, signed_in, "HTTP/1.1 200"));
+        try std.testing.expect(std.mem.indexOf(u8, signed_in, alice_id) != null);
+        try th.expectChallenge("/auth/register-challenge?add", null, "401", "Not signed in");
+        try th.expectChallenge("/auth/register-challenge", as_corrupt, "500", "Corrupted user");
+    }
+    // Signed out, a fresh handle while registration is open.
+    th.auth.config.allow_registration = true;
+    const signed_out = try th.challenge("/auth/register-challenge", null, &out_buf);
+    try std.testing.expect(std.mem.startsWith(u8, signed_out, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, signed_out, alice_id) == null);
+}
+
+test hasQueryFlag {
+    try std.testing.expect(hasQueryFlag("/a?add", "add"));
+    try std.testing.expect(hasQueryFlag("/a?x=1&add=1", "add"));
+    try std.testing.expect(!hasQueryFlag("/a", "add"));
+    try std.testing.expect(!hasQueryFlag("/a?adder", "add"));
+    try std.testing.expect(!hasQueryFlag("/a?x=add", "add"));
 }

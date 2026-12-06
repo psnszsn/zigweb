@@ -154,3 +154,70 @@ test "migrate rebuilds table when CHECK constraint changes" {
     try t.expectEqual(@as(i64, 1), r.int(0));
     try t.expectEqual(@as(i64, 1), r.int(1));
 }
+
+const old_auth_schema =
+    \\CREATE TABLE credentials (id INTEGER PRIMARY KEY, cred_id BLOB NOT NULL UNIQUE, public_key BLOB NOT NULL, created INTEGER NOT NULL DEFAULT (unixepoch()), last_seen INTEGER, name TEXT);
+    \\CREATE TABLE auth_sessions (token_hash BLOB PRIMARY KEY NOT NULL, credential INTEGER NOT NULL REFERENCES credentials(id), created INTEGER NOT NULL, last_seen INTEGER NOT NULL);
+    \\CREATE TABLE notes (id INTEGER PRIMARY KEY, credential INTEGER NOT NULL REFERENCES credentials(id), content TEXT NOT NULL);
+    \\INSERT INTO credentials (id, cred_id, public_key) VALUES (1, X'01', X'02');
+    \\INSERT INTO auth_sessions (token_hash, credential, created, last_seen) VALUES (X'00', 1, 0, 0);
+    \\INSERT INTO notes (credential, content) VALUES (1, 'hi');
+;
+
+test "migrate replaces an app table renamed along with the auth tables" {
+    const conn = openMemory();
+    defer conn.close();
+    conn.execNoArgs("PRAGMA foreign_keys = true") catch unreachable;
+    try conn.execNoArgs(old_auth_schema);
+
+    const NewTables = struct {
+        pub const users = tables.users;
+        pub const credentials = tables.credentials;
+        pub const sessions = tables.sessions;
+        pub const notes: tables.Table = .{ .schema =
+            \\CREATE TABLE IF NOT EXISTS user_notes (id INTEGER PRIMARY KEY, user INTEGER NOT NULL REFERENCES auth_users(id), content TEXT NOT NULL)
+        };
+    };
+    try migrate.migrateSchema(NewTables, t.allocator, conn);
+
+    for ([_][]const u8{ "credentials", "auth_sessions", "notes" }) |name| try t.expect(!tableExists(conn, name));
+    try t.expect(tableExists(conn, "user_notes"));
+    const fk = (try conn.row("PRAGMA foreign_keys", .{})).?;
+    defer fk.deinit();
+    try t.expectEqual(1, fk.int(0));
+}
+
+test "migrate refuses to leave a kept table referencing a dropped one" {
+    const conn = openMemory();
+    defer conn.close();
+    try conn.execNoArgs(old_auth_schema);
+
+    // The app kept `notes` as it was, still referencing `credentials`.
+    const NewTables = struct {
+        pub const users = tables.users;
+        pub const credentials = tables.credentials;
+        pub const sessions = tables.sessions;
+        pub const notes: tables.Table = .{ .schema =
+            \\CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, credential INTEGER NOT NULL REFERENCES credentials(id), content TEXT NOT NULL)
+        };
+    };
+    try t.expectError(error.DanglingForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
+
+    // Nothing changed, and foreign keys are still off as they were.
+    for ([_][]const u8{ "credentials", "auth_sessions", "notes" }) |name| try t.expect(tableExists(conn, name));
+    try t.expect(!tableExists(conn, "auth_users"));
+    const fk = (try conn.row("PRAGMA foreign_keys", .{})).?;
+    defer fk.deinit();
+    try t.expectEqual(0, fk.int(0));
+}
+
+test "migrate leaves foreign keys off if they were off" {
+    const conn = openMemory();
+    defer conn.close();
+    try conn.execNoArgs("CREATE TABLE old_stuff (id INTEGER PRIMARY KEY)");
+    try migrate.migrateSchema(tables, t.allocator, conn);
+    try t.expect(!tableExists(conn, "old_stuff"));
+    const fk = (try conn.row("PRAGMA foreign_keys", .{})).?;
+    defer fk.deinit();
+    try t.expectEqual(0, fk.int(0));
+}
