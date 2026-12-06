@@ -546,3 +546,21 @@ test "migrate sees keys a temporary table of the same name hides" {
     try t.expectError(error.DanglingForeignKey, migrate.migrateSchema(struct {}, t.allocator, conn));
     try t.expect(tableExists(conn, "old_parent"));
 }
+
+test "migrate sees values a temporary table of the same name hides" {
+    const conn = openMemory();
+    defer conn.close();
+    try conn.execNoArgs(
+        \\CREATE TABLE old_parent (id INTEGER PRIMARY KEY);
+        \\CREATE TABLE item (id INTEGER PRIMARY KEY, ref INTEGER REFERENCES old_parent(id));
+        \\INSERT INTO old_parent (id) VALUES (1);
+        \\INSERT INTO item (id, ref) VALUES (1, 1);
+        \\CREATE TEMP TABLE item (id INTEGER PRIMARY KEY, ref INTEGER);
+        \\INSERT INTO temp.item (id, ref) VALUES (1, NULL);
+    );
+    const NewTables = struct {
+        pub const item: tables.Table = .{ .schema = "CREATE TABLE IF NOT EXISTS item (id INTEGER PRIMARY KEY, ref INTEGER)" };
+    };
+    try t.expectError(error.DanglingForeignKey, migrate.migrateSchema(NewTables, t.allocator, conn));
+    try t.expect(tableExists(conn, "old_parent"));
+}
