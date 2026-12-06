@@ -4,6 +4,8 @@ const Html = @import("Html.zig");
 
 const log = std.log.scoped(.server);
 
+pub const Watchdog = @import("server/Watchdog.zig");
+
 /// Full-page HTML. `Vary: Cookie` because the body depends on session.
 pub const html_page_headers: std.http.Server.Request.RespondOptions = .{
     .extra_headers = &.{
@@ -246,6 +248,10 @@ fn testKeepAlive(raw: []const u8) !struct { keep_alive: bool, expect: ?[]const u
     var request = try srv.receiveHead();
     const keep_alive = keepAliveOverUnreadBody(&request);
     return .{ .keep_alive = keep_alive, .expect = request.head.expect };
+}
+
+test {
+    _ = Watchdog;
 }
 
 test "keepAliveOverUnreadBody keeps bodiless and empty requests alive" {

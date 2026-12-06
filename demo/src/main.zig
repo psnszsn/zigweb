@@ -11,6 +11,14 @@ const tables = @import("tables.zig");
 const Queries = @import("Queries.zig");
 
 const log = std.log.scoped(.server);
+const Watchdog = zigweb.server.Watchdog;
+
+/// How long a connection may take to send the next request's head,
+/// including idle time between keep-alive requests.
+const idle_timeout: Io.Duration = .fromSeconds(30);
+/// How long a request may take from its head to the last byte of the
+/// response: reading the body, handling, and writing.
+const request_timeout: Io.Duration = .fromSeconds(30);
 
 const Statements = struct { app: Queries, auth: zigweb.Auth.Queries };
 const Pool = Database.Pool(tables, Statements);
@@ -20,6 +28,7 @@ const Server = struct {
     auth: *zigweb.Auth,
     pool: *Pool,
     etag: *const [18]u8,
+    watchdog: *Watchdog,
 };
 
 /// What a request's handlers use: the shared state, plus the pooled
@@ -61,10 +70,12 @@ pub fn main(init: std.process.Init) !void {
 
     var etag = zigweb.server.generateEtag(io);
 
+    var watchdog: Watchdog = .{};
     const srv: Server = .{
         .auth = &auth,
         .pool = pool,
         .etag = &etag,
+        .watchdog = &watchdog,
     };
 
     // Resolve web root
@@ -86,6 +97,7 @@ pub fn main(init: std.process.Init) !void {
 
     var g: Io.Group = .init;
     defer g.cancel(io);
+    try g.concurrent(io, Watchdog.run, .{ &watchdog, io, .fromSeconds(1) });
 
     while (true) {
         const stream = server.accept(io) catch |err| {
@@ -101,6 +113,9 @@ pub fn main(init: std.process.Init) !void {
 
 fn accept(io: Io, stream: net.Stream, web_dir: Io.Dir, srv: *const Server) void {
     defer stream.close(io);
+    var watched: Watchdog.Entry = .{ .stream = stream };
+    srv.watchdog.watch(io, &watched, idle_timeout);
+    defer srv.watchdog.unwatch(io, &watched);
 
     var recv_buf: [8192]u8 = undefined;
     var send_buf: [8192]u8 = undefined;
@@ -113,7 +128,9 @@ fn accept(io: Io, stream: net.Stream, web_dir: Io.Dir, srv: *const Server) void 
             error.HttpConnectionClosing => return,
             else => return,
         };
+        srv.watchdog.extend(io, &watched, request_timeout);
         serveRequest(&request, io, web_dir, srv) catch return;
+        srv.watchdog.extend(io, &watched, idle_timeout);
     }
 }
 
