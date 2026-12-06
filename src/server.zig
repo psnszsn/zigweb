@@ -35,7 +35,9 @@ pub const Response = struct {
         options: std.http.Server.Request.RespondStreamingOptions,
     ) !void {
         var opts = options;
-        opts.respond_options.keep_alive = opts.respond_options.keep_alive and keepAliveOverUnreadBody(request);
+        // Called first, unconditionally: it also drops a pending 100 Continue.
+        const keep_alive = keepAliveOverUnreadBody(request);
+        opts.respond_options.keep_alive = opts.respond_options.keep_alive and keep_alive;
         self.body_writer = try request.respondStreaming(&self.buffer, opts);
     }
 
@@ -66,11 +68,12 @@ pub fn serveFileCached(request: *std.http.Server.Request, io: Io, dir: Io.Dir, p
 }
 
 fn serveFileInner(request: *std.http.Server.Request, io: Io, dir: Io.Dir, path: []const u8, content_type: []const u8, cache_control: []const u8, etag: *const [18]u8) !void {
+    const keep_alive = keepAliveOverUnreadBody(request);
     var iter = request.iterateHeaders();
     while (iter.next()) |header| {
         if (std.ascii.eqlIgnoreCase(header.name, "if-none-match")) {
             if (std.mem.indexOf(u8, header.value, etag[0..18]) != null) {
-                try request.respond("", .{ .status = .not_modified });
+                try request.respond("", .{ .status = .not_modified, .keep_alive = keep_alive });
                 return;
             }
         }
@@ -80,6 +83,7 @@ fn serveFileInner(request: *std.http.Server.Request, io: Io, dir: Io.Dir, path: 
         log.warn("open {s}: {}", .{ path, err });
         try request.respond("Not Found", .{
             .status = .not_found,
+            .keep_alive = keep_alive,
             .extra_headers = &.{
                 .{ .name = "content-type", .value = "text/plain" },
             },
@@ -100,6 +104,7 @@ fn serveFileInner(request: *std.http.Server.Request, io: Io, dir: Io.Dir, path: 
     var body_writer = try request.respondStreaming(&write_buf, .{
         .content_length = stat.size,
         .respond_options = .{
+            .keep_alive = keep_alive,
             .extra_headers = &headers,
         },
     });
@@ -196,20 +201,45 @@ pub fn checkExpect(request: *std.http.Server.Request) !bool {
 }
 
 /// Decides keep-alive for a response sent while the request body may be
-/// unread. Every response helper here applies it.
+/// unread. Every response helper here applies it; pass it as `keep_alive`
+/// when responding directly without reading the body.
 ///
 /// A response that keeps the connection alive must first drain the body.
 /// std.http asserts when the client ends that body early, or when it has no
-/// framing at all (no `validateBodyFraming` call). So when a body may be
-/// unread, the connection closes instead, and a pending `100 Continue` is
-/// dropped so the client isn't asked for a body the server will throw away.
-fn keepAliveOverUnreadBody(request: *std.http.Server.Request) bool {
+/// framing at all (no `validateBodyFraming` call). On GET, HEAD and other
+/// methods std never reads a body for, a declared one would stay queued and
+/// be parsed as the next request. So whenever a body may be unread, the
+/// connection closes instead, and a pending `100 Continue` is dropped so the
+/// client isn't asked for a body the server will throw away.
+pub fn keepAliveOverUnreadBody(request: *std.http.Server.Request) bool {
     const head = request.head;
-    if (request.server.reader.state != .received_head or !head.method.requestHasBody()) return true;
-    // Unframed (null length, no transfer coding) counts as unread: std can't drain it.
-    if (head.transfer_encoding == .none and (head.content_length orelse 1) == 0) return true;
+    if (request.server.reader.state != .received_head) return true;
+    // With no Content-Length or transfer coding, std reads a POST-like body
+    // as unframed (unread, can't be drained), and other methods as empty.
+    const absent: u64 = if (head.method.requestHasBody()) 1 else 0;
+    if (head.transfer_encoding == .none and (head.content_length orelse absent) == 0) return true;
     request.head.expect = null;
     return false;
+}
+
+/// Call before closing a connection the server ended (any reader state but
+/// `.ready`), with the response already flushed. Closing a socket that still
+/// has unread input makes the kernel send RST, and a client still uploading
+/// a body can lose the response to it. So this stops sending, then discards
+/// input until the client closes or two seconds pass.
+pub fn drainBeforeClose(io: Io, stream: Io.net.Stream) void {
+    stream.shutdown(io, .send) catch return;
+    const deadline: Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(2), .clock = .awake });
+    var buf: [4096]u8 = undefined;
+    var data: [1][]u8 = .{&buf};
+    while (true) {
+        const result = io.operateTimeout(.{ .net_read = .{
+            .socket_handle = stream.socket.handle,
+            .data = &data,
+        } }, .{ .deadline = deadline }) catch return;
+        const read = result.net_read catch return;
+        if (read.data_len == 0) return;
+    }
 }
 
 /// Responds and ends the connection, even when the request body was fully
@@ -277,6 +307,33 @@ pub fn sdNotify(path: []const u8) void {
     const msg = "READY=1";
     _ = posix.system.sendto(fd, msg.ptr, msg.len, 0, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
     log.info("Notified systemd (NOTIFY_SOCKET={s})", .{path});
+}
+
+fn testKeepAlive(raw: []const u8) !struct { keep_alive: bool, expect: ?[]const u8 } {
+    var in: std.Io.Reader = .fixed(raw);
+    var out_buf: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var srv = std.http.Server.init(&in, &out);
+    var request = try srv.receiveHead();
+    const keep_alive = keepAliveOverUnreadBody(&request);
+    return .{ .keep_alive = keep_alive, .expect = request.head.expect };
+}
+
+test "keepAliveOverUnreadBody keeps bodiless and empty requests alive" {
+    try std.testing.expect((try testKeepAlive("GET / HTTP/1.1\r\n\r\n")).keep_alive);
+    try std.testing.expect((try testKeepAlive("GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n")).keep_alive);
+    try std.testing.expect((try testKeepAlive("POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n")).keep_alive);
+}
+
+test "keepAliveOverUnreadBody closes over any unread body" {
+    // A body declared on GET would otherwise be parsed as the next request.
+    try std.testing.expect(!(try testKeepAlive("GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\nGET /")).keep_alive);
+    try std.testing.expect(!(try testKeepAlive("GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")).keep_alive);
+    try std.testing.expect(!(try testKeepAlive("POST / HTTP/1.1\r\n\r\n")).keep_alive);
+    try std.testing.expect(!(try testKeepAlive("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")).keep_alive);
+    const r = try testKeepAlive("POST / HTTP/1.1\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n");
+    try std.testing.expect(!r.keep_alive);
+    try std.testing.expectEqual(@as(?[]const u8, null), r.expect);
 }
 
 fn testFraming(raw: []const u8) !struct { ok: bool, content_length: ?u64 } {

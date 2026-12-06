@@ -104,6 +104,8 @@ fn accept(io: Io, stream: net.Stream, web_dir: Io.Dir, app: *const App) void {
         };
         serveRequest(&request, io, web_dir, app) catch return;
     }
+    // The server ended the connection; let the client read the response.
+    zigweb.server.drainBeforeClose(io, stream);
 }
 
 /// Parsed view of `request.head.target`. The raw form is `<path>[?<query>]`;

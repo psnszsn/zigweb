@@ -101,6 +101,7 @@ pub const Ctx = struct {
         var write_buf: [4096]u8 = undefined;
         var body_writer = try request.respondStreaming(&write_buf, .{
             .respond_options = .{
+                .keep_alive = server.keepAliveOverUnreadBody(request),
                 .extra_headers = &.{
                     .{ .name = "content-type", .value = "application/json" },
                 },
@@ -260,6 +261,7 @@ pub const Ctx = struct {
         var write_buf: [4096]u8 = undefined;
         var body_writer = try request.respondStreaming(&write_buf, .{
             .respond_options = .{
+                .keep_alive = server.keepAliveOverUnreadBody(request),
                 .extra_headers = &.{
                     .{ .name = "content-type", .value = "application/json" },
                 },
@@ -473,11 +475,10 @@ pub const Ctx = struct {
         // domain-scoped session cookie survives logout.
         var cookie_buf: [cookie_buf_len]u8 = undefined;
         const cookie = ctx.auth.sessionCookie(&cookie_buf, "", 0);
-        // keep_alive = false: logout never reads its body, and draining a
-        // declared body that ends early trips an assert in std.http.
+        // Logout never reads its body.
         try request.respond("", .{
             .status = .see_other,
-            .keep_alive = false,
+            .keep_alive = server.keepAliveOverUnreadBody(request),
             .extra_headers = &.{
                 .{ .name = "location", .value = "/" },
                 .{ .name = "set-cookie", .value = cookie },
