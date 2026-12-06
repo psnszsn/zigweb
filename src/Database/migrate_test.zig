@@ -43,6 +43,28 @@ test "migrate is idempotent on current schema" {
     try t.expect(tableExists(conn, "auth_sessions"));
 }
 
+test "migrate drops the old plaintext sessions table" {
+    const conn = openMemory();
+    defer conn.close();
+
+    conn.execNoArgs("PRAGMA foreign_keys = true") catch unreachable;
+    try conn.execNoArgs(
+        \\CREATE TABLE credentials (id INTEGER PRIMARY KEY, cred_id BLOB NOT NULL UNIQUE, public_key BLOB NOT NULL, created INTEGER NOT NULL DEFAULT (unixepoch()), last_seen INTEGER, name TEXT);
+        \\CREATE TABLE sessions (token BLOB PRIMARY KEY, credential INTEGER NOT NULL REFERENCES credentials(id), created INTEGER NOT NULL DEFAULT (unixepoch()));
+        \\INSERT INTO credentials (id, cred_id, public_key) VALUES (1, X'01', X'02');
+        \\INSERT INTO sessions (token, credential) VALUES (X'00112233445566778899aabbccddeeff', 1);
+    );
+
+    try migrate.migrateSchema(tables, t.allocator, conn);
+
+    try t.expect(!tableExists(conn, "sessions"));
+    try t.expect(tableExists(conn, "auth_sessions"));
+    const count = (try conn.row("SELECT (SELECT count(*) FROM auth_sessions), (SELECT count(*) FROM credentials)", .{})).?;
+    defer count.deinit();
+    try t.expectEqual(0, count.int(0));
+    try t.expectEqual(1, count.int(1));
+}
+
 test "migrate drops removed tables" {
     const conn = openMemory();
     defer conn.close();

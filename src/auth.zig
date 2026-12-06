@@ -42,10 +42,10 @@ pub const Config = struct {
     cookie_domain: ?[]const u8 = null,
     /// A session unused for this long is rejected. `last_seen` lags use by
     /// up to a day, so a session can expire up to a day early. Must be
-    /// longer than a day.
+    /// longer than a day and at most `session_max_age`. Whole seconds count.
     session_idle_timeout: Io.Duration = .fromSeconds(30 * std.time.s_per_day),
-    /// A session older than this is rejected however recently it was used.
-    /// Also the cookie's `Max-Age`.
+    /// A session this old is rejected however recently it was used. Also the
+    /// cookie's `Max-Age`, so at most `maxInt(u32)` seconds.
     session_max_age: Io.Duration = .fromSeconds(365 * std.time.s_per_day),
 };
 
@@ -79,9 +79,11 @@ pub const Queries = struct {
         "SELECT credential, created, last_seen FROM auth_sessions WHERE token_hash = ?",
         .{ .kind = .row, .cols = struct { credential: i64, created: i64, last_seen: i64 }, .args = struct { zqlite.Blob } },
     ),
+    /// The `last_seen` guard keeps a concurrent request that read the same
+    /// row from writing a second time, or moving `last_seen` back.
     touch_session: Database.Query(
-        "UPDATE auth_sessions SET last_seen = ? WHERE token_hash = ?",
-        .{ .kind = .exec, .args = struct { i64, zqlite.Blob } },
+        "UPDATE auth_sessions SET last_seen = :now WHERE token_hash = :hash AND last_seen <= :touch_cutoff",
+        .{ .kind = .exec, .args = struct { now: i64, hash: zqlite.Blob, touch_cutoff: i64 } },
     ),
     delete_expired_sessions: Database.Query(
         "DELETE FROM auth_sessions WHERE last_seen <= :idle_cutoff OR created <= :age_cutoff",
@@ -92,10 +94,12 @@ pub const Queries = struct {
 pub fn init(auth: *Auth, cfg: Config, mtx: *Io.Mutex) InitError!void {
     if (cfg.cookie_domain) |d| if (!validCookieDomain(d)) return error.InvalidCookieDomain;
     // Within a day `last_seen` may not move, so a shorter idle timeout would
-    // expire sessions in use. Max-Age is a u32.
-    if (cfg.session_idle_timeout.toSeconds() <= last_seen_interval_s or
-        cfg.session_max_age.toSeconds() <= 0 or
-        cfg.session_max_age.toSeconds() > std.math.maxInt(u32)) return error.InvalidSessionLifetime;
+    // expire sessions in use. Max-Age is a u32. Compared in whole seconds,
+    // as the cutoffs are, but still i96: `toSeconds` can't narrow the largest
+    // durations to i64.
+    const idle = @divTrunc(cfg.session_idle_timeout.nanoseconds, std.time.ns_per_s);
+    const age = @divTrunc(cfg.session_max_age.nanoseconds, std.time.ns_per_s);
+    if (idle <= last_seen_interval_s or idle > age or age > std.math.maxInt(u32)) return error.InvalidSessionLifetime;
     auth.* = .{
         .config = cfg,
         .mutex = mtx,
@@ -466,12 +470,12 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
                 error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
             };
 
-            const now = Io.Timestamp.now(io, .real).toSeconds();
             const session_ok = blk: {
                 const slot = try ctx.pool.acquire(io);
                 defer ctx.pool.release(io, slot);
+                const now = Io.Timestamp.now(io, .real).toSeconds();
                 auth.createSession(queries(slot), slot.db, token, cred_db_id, now) catch {
-                    log.err("insert session failed: {s}", .{slot.db.conn.lastError()});
+                    log.err("create session failed: {s}", .{slot.db.conn.lastError()});
                     break :blk false;
                 };
                 break :blk true;
@@ -534,10 +538,11 @@ pub fn Ctx(comptime Pool: type, comptime field: std.meta.FieldEnum(@FieldType(Po
             if (ctx.auth.config.debug_bypass) return 1;
 
             const token = parseSessionToken(request) orelse return null;
-            const now = Io.Timestamp.now(io, .real).toSeconds();
 
             const slot = try ctx.pool.acquire(io);
             defer ctx.pool.release(io, slot);
+            // Read after the wait for a slot, which can cross an expiry.
+            const now = Io.Timestamp.now(io, .real).toSeconds();
             return ctx.auth.findSession(queries(slot), slot.db, token, now);
         }
     };
@@ -569,10 +574,7 @@ fn cutoffs(auth: *const Auth, now: i64) Cutoffs {
 /// the live sessions plus those that expired since the last login.
 fn createSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, credential: i64, now: i64) !void {
     const cut = auth.cutoffs(now);
-    // Only housekeeping: the next login retries it.
-    qs.delete_expired_sessions.run(@src(), db, .{ .idle_cutoff = cut.idle, .age_cutoff = cut.age }) catch {
-        log.err("delete expired sessions failed: {s}", .{db.conn.lastError()});
-    };
+    try qs.delete_expired_sessions.run(@src(), db, .{ .idle_cutoff = cut.idle, .age_cutoff = cut.age });
     const hash = hashToken(token);
     try qs.insert_session.run(@src(), db, .{ .hash = zqlite.blob(&hash), .credential = credential, .now = now });
 }
@@ -592,7 +594,11 @@ fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u
     if (now - last_seen >= last_seen_interval_s) {
         // The session is valid either way; a missed write only means the
         // idle timeout counts from the previous one.
-        qs.touch_session.run(@src(), db, .{ now, zqlite.blob(&hash) }) catch {
+        qs.touch_session.run(@src(), db, .{
+            .now = now,
+            .hash = zqlite.blob(&hash),
+            .touch_cutoff = now - last_seen_interval_s,
+        }) catch {
             log.err("touch session failed: {s}", .{db.conn.lastError()});
         };
     }
@@ -1015,9 +1021,11 @@ test "sessions are stored and found by the token's SHA-256" {
     try std.testing.expectEqual(7, ts.find(TestSessions.token, TestSessions.t0));
     try std.testing.expectEqual(null, ts.find(@splat(0xcd), TestSessions.t0));
 
+    // SHA-256 of 16 bytes of 0xab, from Python's hashlib.
+    var expected: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&expected, "5a2cfe8ab935918525d44fd6fd87c70fc83b4f29d1a727672e1b48f380473fc1");
     const row = (try ts.db.conn.row("SELECT token_hash FROM auth_sessions", .{})).?;
     defer row.deinit();
-    const expected = hashToken(TestSessions.token);
     try std.testing.expectEqualSlices(u8, &expected, row.blob(0));
 }
 
@@ -1033,6 +1041,8 @@ test "a session expires after the idle timeout" {
     try ts.create(@splat(1), t0);
     try std.testing.expectEqual(7, ts.find(@splat(1), t0 + idle - 1));
     try ts.create(@splat(2), t0);
+    try std.testing.expectEqual(null, ts.find(@splat(2), t0 + idle));
+    // Rejecting it doesn't move last_seen, so it stays expired.
     try std.testing.expectEqual(null, ts.find(@splat(2), t0 + idle));
 
     // Use slides the timeout: seen at t1, it lasts until t1 + idle.
@@ -1072,6 +1082,12 @@ test "last_seen moves at most once a day" {
     try ts.create(TestSessions.token, t0);
     try std.testing.expectEqual(7, ts.find(TestSessions.token, t0 + day - 1));
     try std.testing.expectEqual(t0, try ts.int("SELECT last_seen FROM auth_sessions"));
+    // A request that read last_seen before this one moved it writes nothing.
+    const hash = hashToken(TestSessions.token);
+    try ts.qs.touch_session.run(@src(), ts.db, .{ .now = t0 + day + 5, .hash = zqlite.blob(&hash), .touch_cutoff = t0 + 5 });
+    try ts.qs.touch_session.run(@src(), ts.db, .{ .now = t0 + day, .hash = zqlite.blob(&hash), .touch_cutoff = t0 });
+    try std.testing.expectEqual(t0 + day + 5, try ts.int("SELECT last_seen FROM auth_sessions"));
+    try ts.db.conn.exec("UPDATE auth_sessions SET last_seen = ?", .{t0});
     try std.testing.expectEqual(7, ts.find(TestSessions.token, t0 + day));
     try std.testing.expectEqual(t0 + day, try ts.int("SELECT last_seen FROM auth_sessions"));
     try std.testing.expectEqual(7, ts.find(TestSessions.token, t0 + 2 * day - 1));
@@ -1086,17 +1102,19 @@ test "creating a session deletes expired ones" {
     const t0 = TestSessions.t0;
     const idle = ts.auth.config.session_idle_timeout.toSeconds();
     const max_age = ts.auth.config.session_max_age.toSeconds();
+    const step = 20 * TestSessions.day;
 
-    try ts.create(@splat(1), t0); // idle by t0 + idle
-    try ts.create(@splat(2), t0 + 1); // kept in use, past the cap at t0 + 1 + max_age
-    var t = t0 + 1;
-    while (t + 20 * TestSessions.day < t0 + 1 + max_age) {
-        t += 20 * TestSessions.day;
-        _ = ts.find(@splat(2), t);
-    }
-    try ts.create(@splat(3), t0 + idle);
+    try ts.create(@splat(1), t0); // left idle
+    try ts.create(@splat(2), t0 + 1); // kept in use until past the cap
+    try std.testing.expectEqual(7, ts.find(@splat(2), t0 + step));
+    try ts.create(@splat(3), t0 + idle); // 1 is idle
     try std.testing.expectEqual(2, try ts.int("SELECT count(*) FROM auth_sessions"));
-    try ts.create(@splat(4), t0 + 1 + max_age);
+    var t = t0 + step;
+    while (t + step < t0 + 1 + max_age) {
+        t += step;
+        try std.testing.expectEqual(7, ts.find(@splat(2), t));
+    }
+    try ts.create(@splat(4), t0 + 1 + max_age); // 2 is past the cap, 3 idle
     try std.testing.expectEqual(1, try ts.int("SELECT count(*) FROM auth_sessions"));
     try std.testing.expectEqual(7, ts.find(@splat(4), t0 + 1 + max_age));
 }
@@ -1107,10 +1125,21 @@ test "init rejects session lifetimes it can't honour" {
     var cfg: Config = .{ .app_name = "t", .origin = "https://x", .rp_id = "x" };
     cfg.session_idle_timeout = .fromSeconds(std.time.s_per_day);
     try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, &mutex));
+    // The cutoffs use whole seconds, so this is still exactly a day.
+    cfg.session_idle_timeout = .fromNanoseconds(std.time.ns_per_day + std.time.ns_per_s - 1);
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, &mutex));
     cfg.session_idle_timeout = .fromSeconds(std.time.s_per_day + 1);
     try auth.init(cfg, &mutex);
     cfg.session_max_age = .fromSeconds(0);
     try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, &mutex));
     cfg.session_max_age = .fromSeconds(std.math.maxInt(u32) + 1);
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, &mutex));
+    cfg.session_max_age = .max;
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, &mutex));
+    cfg.session_max_age = .fromSeconds(std.math.maxInt(u32));
+    try auth.init(cfg, &mutex);
+    cfg.session_idle_timeout = .max;
+    try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, &mutex));
+    cfg.session_idle_timeout = .fromSeconds(std.math.maxInt(u32) + 1); // longer than the cap
     try std.testing.expectError(error.InvalidSessionLifetime, auth.init(cfg, &mutex));
 }

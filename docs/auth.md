@@ -47,11 +47,11 @@ grep -n -A4 'switch (inserted)' src/auth.zig
 ```
 
 ```output
-275:            switch (inserted) {
-276-                .ok => {},
-277-                .duplicate => return fail(request, .conflict, "Credential already registered"),
-278-                .failed => return fail(request, .internal_server_error, "Internal Server Error"),
-279-            }
+279:            switch (inserted) {
+280-                .ok => {},
+281-                .duplicate => return fail(request, .conflict, "Credential already registered"),
+282-                .failed => return fail(request, .internal_server_error, "Internal Server Error"),
+283-            }
 ```
 
 ## 2. Login
@@ -77,53 +77,57 @@ grep -n -A14 'Consumed only after the signature verifies' src/auth.zig
 ```
 
 ```output
-457:            // Consumed only after the signature verifies, so a failed attempt
-458-            // doesn't burn a valid challenge.
-459-            if (!auth.consumeChallengeLocked(challenge_raw, io)) {
-460-                return fail(request, .bad_request, "Unknown challenge");
-461-            }
-462-
-463-            var token: [16]u8 = undefined;
-464-            io.randomSecure(&token) catch |err| switch (err) {
-465-                error.Canceled => return error.Canceled,
-466-                error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
-467-            };
-468-
-469-            const now = Io.Timestamp.now(io, .real).toSeconds();
-470-            const session_ok = blk: {
-471-                const slot = try ctx.pool.acquire(io);
+461:            // Consumed only after the signature verifies, so a failed attempt
+462-            // doesn't burn a valid challenge.
+463-            if (!auth.consumeChallengeLocked(challenge_raw, io)) {
+464-                return fail(request, .bad_request, "Unknown challenge");
+465-            }
+466-
+467-            var token: [16]u8 = undefined;
+468-            io.randomSecure(&token) catch |err| switch (err) {
+469-                error.Canceled => return error.Canceled,
+470-                error.EntropyUnavailable => return fail(request, .service_unavailable, "Entropy unavailable"),
+471-            };
+472-
+473-            const session_ok = blk: {
+474-                const slot = try ctx.pool.acquire(io);
+475-                defer ctx.pool.release(io, slot);
 ```
 
 The session cookie is `HttpOnly; SameSite=Lax; Path=/`, plus `Secure` unless `secure_cookie = false`. With `cookie_domain` set it also carries `Domain=`, which shares the token with every matching subdomain. Combined with open registration, a subdomain gate that only checks for a session admits anyone who registers.
 
 ## 3. Session lifetime
 
-The database holds the SHA-256 of each session token, never the token itself, so a copy of the database can't be used to log in. A session is rejected once it has gone unused for `session_idle_timeout` (default 30 days), or once it is older than `session_max_age` (default 365 days) however recently it was used. The cookie's `Max-Age` is `session_max_age`. To save writes, `last_seen` moves at most once a day, so a session can expire up to a day before its idle timeout:
+The database holds the SHA-256 of each session token, never the token itself, so a copy of the database can't be used to log in. A session is rejected once it has gone unused for `session_idle_timeout` (default 30 days), or once its age reaches `session_max_age` (default 365 days) however recently it was used. Both count whole seconds. The cookie's `Max-Age` is `session_max_age`. To save writes, `last_seen` moves at most once a day, so a session can expire up to a day before its idle timeout:
 
 ```bash
-grep -n -A18 '^fn findSession' src/auth.zig
+grep -n -A22 '^fn findSession' src/auth.zig
 ```
 
 ```output
-582:fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, now: i64) ?i64 {
-583-    const hash = hashToken(token);
-584-    // The row is reset before the write below, so no read snapshot is open.
-585-    const credential, const created, const last_seen = blk: {
-586-        const row = qs.select_session.run(@src(), db, .{zqlite.blob(&hash)}) orelse return null;
-587-        defer row.deinit();
-588-        break :blk .{ row.get(.credential), row.get(.created), row.get(.last_seen) };
-589-    };
-590-    const cut = auth.cutoffs(now);
-591-    if (last_seen <= cut.idle or created <= cut.age) return null;
-592-    if (now - last_seen >= last_seen_interval_s) {
-593-        // The session is valid either way; a missed write only means the
-594-        // idle timeout counts from the previous one.
-595-        qs.touch_session.run(@src(), db, .{ now, zqlite.blob(&hash) }) catch {
-596-            log.err("touch session failed: {s}", .{db.conn.lastError()});
-597-        };
-598-    }
-599-    return credential;
-600-}
+584:fn findSession(auth: *const Auth, qs: *const Queries, db: Database, token: [16]u8, now: i64) ?i64 {
+585-    const hash = hashToken(token);
+586-    // The row is reset before the write below, so no read snapshot is open.
+587-    const credential, const created, const last_seen = blk: {
+588-        const row = qs.select_session.run(@src(), db, .{zqlite.blob(&hash)}) orelse return null;
+589-        defer row.deinit();
+590-        break :blk .{ row.get(.credential), row.get(.created), row.get(.last_seen) };
+591-    };
+592-    const cut = auth.cutoffs(now);
+593-    if (last_seen <= cut.idle or created <= cut.age) return null;
+594-    if (now - last_seen >= last_seen_interval_s) {
+595-        // The session is valid either way; a missed write only means the
+596-        // idle timeout counts from the previous one.
+597-        qs.touch_session.run(@src(), db, .{
+598-            .now = now,
+599-            .hash = zqlite.blob(&hash),
+600-            .touch_cutoff = now - last_seen_interval_s,
+601-        }) catch {
+602-            log.err("touch session failed: {s}", .{db.conn.lastError()});
+603-        };
+604-    }
+605-    return credential;
+606-}
 ```
 
 Expired rows are deleted at login: each new session first deletes every expired one, so the table holds the live sessions plus any that expired since the last login.
@@ -133,10 +137,10 @@ grep -n -A3 'delete_expired_sessions: Database.Query' src/auth.zig
 ```
 
 ```output
-86:    delete_expired_sessions: Database.Query(
-87-        "DELETE FROM auth_sessions WHERE last_seen <= :idle_cutoff OR created <= :age_cutoff",
-88-        .{ .kind = .exec, .args = struct { idle_cutoff: i64, age_cutoff: i64 } },
-89-    ),
+88:    delete_expired_sessions: Database.Query(
+89-        "DELETE FROM auth_sessions WHERE last_seen <= :idle_cutoff OR created <= :age_cutoff",
+90-        .{ .kind = .exec, .args = struct { idle_cutoff: i64, age_cutoff: i64 } },
+91-    ),
 ```
 
 ## 4. Request checks

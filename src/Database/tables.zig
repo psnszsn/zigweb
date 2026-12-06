@@ -62,8 +62,7 @@ pub const credentials: Table = .{
 
 /// Keyed by the SHA-256 of the cookie's token, never the token itself.
 /// `created` and `last_seen` are unix seconds; `Auth` rejects and sweeps
-/// expired rows. The table is `auth_sessions`, not `sessions`, so the
-/// migrator drops the old table that held plaintext tokens.
+/// expired rows.
 pub const sessions: Table = .{
     .schema =
     \\CREATE TABLE IF NOT EXISTS auth_sessions (
