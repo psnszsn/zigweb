@@ -475,6 +475,12 @@ pub fn Rows(config: QueryConfig) type {
                 return r.row.text(@backingInt(col));
             }
 
+            /// The column's bytes as stored, never converted between text
+            /// encodings as `textNoDupe` may be.
+            pub fn blobNoDupe(r: Row, col: std.meta.FieldEnum(config.cols)) []const u8 {
+                return r.row.blob(@backingInt(col));
+            }
+
             pub fn text(r: Row, allocator: std.mem.Allocator, col: std.meta.FieldEnum(config.cols)) ![]u8 {
                 return allocator.dupe(u8, r.row.text(@backingInt(col)));
             }
