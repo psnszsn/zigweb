@@ -119,24 +119,6 @@ pub fn Pool(comptime Tables: type, comptime Statements: type) type {
             self.cond.signal(io);
         }
 
-        /// A `Database.Lender` for one field of `Statements`, for code that
-        /// knows only that field's Queries type.
-        pub fn lender(self: *Self, comptime field: std.meta.FieldEnum(Statements)) Database.Lender(@FieldType(Statements, @tagName(field))) {
-            const L = Database.Lender(@FieldType(Statements, @tagName(field)));
-            const impl = struct {
-                fn acquire(ptr: *anyopaque, io: Io) Io.Cancelable!L.Lease {
-                    const pool: *Self = @ptrCast(@alignCast(ptr));
-                    const slot = try pool.acquire(io);
-                    return .{ .db = slot.db, .qs = &@field(slot.qs, @tagName(field)), .handle = slot };
-                }
-                fn release(ptr: *anyopaque, io: Io, lease: L.Lease) void {
-                    const pool: *Self = @ptrCast(@alignCast(ptr));
-                    pool.release(io, @ptrCast(@alignCast(lease.handle)));
-                }
-            };
-            return .{ .ptr = self, .acquireFn = impl.acquire, .releaseFn = impl.release };
-        }
-
         fn initStatements(db: Database) Statements {
             var qs: Statements = undefined;
             const info = @typeInfo(Statements).@"struct";
