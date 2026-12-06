@@ -46,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
     if (bypass_login) {
         const slot = try pool.acquire(io);
         defer pool.release(io, slot);
-        slot.db.conn.exec("INSERT OR IGNORE INTO credentials (id, cred_id, public_key) VALUES (1, X'00', X'00')", .{}) catch {};
+        slot.db.conn.exec("INSERT OR IGNORE INTO auth_users (id, handle) VALUES (1, zeroblob(64))", .{}) catch {};
     }
 
     var etag = zigweb.server.generateEtag(io);

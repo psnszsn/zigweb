@@ -162,7 +162,7 @@ fn renderNotesCell(row: NotesQuery.Row, field: std.meta.FieldEnum(NotesQuery.Col
 
 /// Render only the swap-target region (`#notes-table`).
 pub fn renderTableRegion(h: Html, slot: *Pool.Slot, qp: QueryParams) !void {
-    const credential = h.session orelse return;
+    const user = h.session orelse return;
     const offset: i64 = @intCast((qp.page - 1) * qp.size);
     const limit: i64 = @intCast(qp.size);
 
@@ -170,7 +170,7 @@ pub fn renderTableRegion(h: Html, slot: *Pool.Slot, qp: QueryParams) !void {
     const status_json = Table.choiceToJsonArray(&status_buf, qp.status);
 
     var rows = slot.qs.app.notes_list_filtered.run(@src(), slot.db, .{
-        .credential = credential,
+        .user = user,
         .status = status_json,
         .category = qp.category,
         .q = qp.q,
@@ -182,7 +182,7 @@ pub fn renderTableRegion(h: Html, slot: *Pool.Slot, qp: QueryParams) !void {
     defer rows.deinit();
 
     const count_row = slot.qs.app.notes_count_filtered.run(@src(), slot.db, .{
-        .credential = credential,
+        .user = user,
         .status = status_json,
         .category = qp.category,
         .q = qp.q,
@@ -288,7 +288,7 @@ fn handleExport(request: *std.http.Server.Request, io: std.Io, app: *const App, 
     const slot = try app.pool.acquire(io);
     defer app.pool.release(io, slot);
     var rows = slot.qs.app.notes_list_filtered.run(@src(), slot.db, .{
-        .credential = session,
+        .user = session,
         .status = null,
         .category = null,
         .q = null,

@@ -57,12 +57,18 @@ pub fn migrateSchema(comptime Tables: type, gpa: Allocator, conn: zqlite.Conn) !
         conn.execNoArgs(pristine_sql) catch return error.CreateTableFailed;
     }
 
-    // Removed tables (in db but not in pristine)
-    for (db_tables.keys()) |name| {
-        if (!pristine_tables.contains(name)) {
-            changes_made = true;
-            log.info("Dropping table '{s}'", .{name});
-            try dropTable(conn, name);
+    // Removed tables (in db but not in pristine). Foreign keys are off
+    // meanwhile, or dropping a table that another removed table still
+    // references would fail (DROP TABLE deletes its rows first).
+    {
+        conn.execNoArgs("PRAGMA foreign_keys=OFF") catch return error.MigrateFailed;
+        defer conn.execNoArgs("PRAGMA foreign_keys=ON") catch {};
+        for (db_tables.keys()) |name| {
+            if (!pristine_tables.contains(name)) {
+                changes_made = true;
+                log.info("Dropping table '{s}'", .{name});
+                try dropTable(conn, name);
+            }
         }
     }
 
