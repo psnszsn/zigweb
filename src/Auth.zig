@@ -69,7 +69,6 @@ challenge_key: [HmacSha256.key_length]u8,
 /// doesn't hold one.
 pool: *database.Pool,
 
-
 pub fn init(auth: *Auth, cfg: Config, pool: *database.Pool, io: Io) InitError!void {
     if (cfg.cookie_domain) |d| if (!validCookieDomain(d)) return error.InvalidCookieDomain;
     // Within a day `last_seen` may not move, so a shorter idle timeout would
@@ -148,9 +147,19 @@ pub fn handleRegisterChallenge(auth: *Auth, request: *std.http.Server.Request, i
     try body_writer.end();
 }
 
+const UserInitializer = fn (*const database.Tx, i64, []const u8) anyerror!void;
+
 /// Stores a new passkey for the user its challenge named: the
 /// signed-in user, or a new one if registration is open.
 pub fn handleRegister(auth: *Auth, request: *std.http.Server.Request, io: Io) !void {
+    return auth.handleRegisterWith(request, io, null);
+}
+
+/// Initialize application data for a new user in the registration transaction.
+/// The initializer receives the original JSON body (including any extra fields).
+/// Return error.InvalidProfile for a 400, any other error for a 500. Either
+/// rolls back registration. Adding another passkey never calls the initializer.
+pub fn handleRegisterWith(auth: *Auth, request: *std.http.Server.Request, io: Io, comptime initUser: ?UserInitializer) !void {
     // `readJsonPost` checks again; this one makes a bad Expect a 417
     // even when registration is closed, as on the challenge GET.
     if (!try server.checkExpect(request)) return;
@@ -281,7 +290,7 @@ pub fn handleRegister(auth: *Auth, request: *std.http.Server.Request, io: Io) !v
 
     // checkChallenge passed, so the state is there.
     const handle = challenge_state.?[challenge_state_base_len..];
-    const Stored = union(enum) { user: i64, closed, wrong_user, duplicate, failed };
+    const Stored = union(enum) { user: i64, closed, wrong_user, duplicate, invalid_profile, failed };
     const stored: Stored = blk: {
         const conn = try auth.pool.acquire(io);
         defer auth.pool.release(io, conn);
@@ -311,7 +320,13 @@ pub fn handleRegister(auth: *Auth, request: *std.http.Server.Request, io: Io) !v
                 log.err("insert user failed: {s}", .{conn.lastError()});
                 break :blk .failed;
             };
-            break :user conn.raw.lastInsertedRowId();
+            const id = conn.raw.lastInsertedRowId();
+            if (initUser) |initialize| initialize(&tx, id, body) catch |err| {
+                if (err == error.InvalidProfile) break :blk .invalid_profile;
+                log.err("initialize user failed: {}", .{err});
+                break :blk .failed;
+            };
+            break :user id;
         };
         Query.run(.insert_credential, conn, .{
             user,
@@ -333,6 +348,7 @@ pub fn handleRegister(auth: *Auth, request: *std.http.Server.Request, io: Io) !v
         .closed => return fail(request, .forbidden, "Registration closed"),
         .wrong_user => return fail(request, .forbidden, "Not signed in as this user"),
         .duplicate => return fail(request, .conflict, "Credential already registered"),
+        .invalid_profile => return fail(request, .bad_request, "Invalid profile"),
         .failed => return fail(request, .internal_server_error, "Internal Server Error"),
     };
 
@@ -1443,7 +1459,7 @@ const TestHandlers = struct {
     /// POSTs a `none` registration of credential `cred_id` under a challenge
     /// issued for `handle`, with the session cookie `session` if given, and
     /// returns the response's status line and body.
-    fn register(th: *TestHandlers, handle: UserHandle, cred_id: [16]u8, session: ?[32]u8, out_buf: []u8) ![]const u8 {
+    fn register(th: *TestHandlers, comptime initUser: ?UserInitializer, handle: UserHandle, cred_id: [16]u8, session: ?[32]u8, out_buf: []u8) ![]const u8 {
         var state: ChallengeState(.create) = @splat(0);
         std.mem.writeInt(i64, state[16..24], Io.Timestamp.now(std.testing.io, .real).toSeconds() + 60, .big);
         state[challenge_state_base_len..].* = handle;
@@ -1485,14 +1501,14 @@ const TestHandlers = struct {
         var out: Io.Writer = .fixed(out_buf);
         var http_server = std.http.Server.init(&in, &out);
         var request = try http_server.receiveHead();
-        try th.auth.handleRegister(&request, std.testing.io);
+        try th.auth.handleRegisterWith(&request, std.testing.io, initUser);
         return out.buffered();
     }
 
     /// Checks the status line and that the body ends with `message`.
     fn expectRegister(th: *TestHandlers, handle: UserHandle, cred_id: [16]u8, session: ?[32]u8, comptime status: []const u8, comptime message: []const u8) !void {
         var out_buf: [1024]u8 = undefined;
-        try expectResponse(try th.register(handle, cred_id, session, &out_buf), status, message);
+        try expectResponse(try th.register(null, handle, cred_id, session, &out_buf), status, message);
     }
 
     /// GETs `target` (the register-challenge endpoint) with the session
@@ -1531,6 +1547,32 @@ const TestHandlers = struct {
 };
 
 const registered = "{\"ok\":true}";
+
+test "profile initialization is atomic and only runs for a new user" {
+    var th: TestHandlers = undefined;
+    try th.init(.{ .app_name = "t", .origin = TestHandlers.origin, .rp_id = "x", .secure_cookie = false });
+    defer th.deinit();
+    try th.exec("CREATE TABLE profiles (user INTEGER PRIMARY KEY REFERENCES auth_users(id))");
+    const Profile = struct {
+        fn create(tx: *const database.Tx, id: i64, body: []const u8) !void {
+            try std.testing.expect(std.mem.find(u8, body, "attestationObject") != null);
+            try tx.conn.raw.exec("INSERT INTO profiles VALUES (?)", .{id});
+        }
+        fn reject(tx: *const database.Tx, id: i64, body: []const u8) !void {
+            try create(tx, id, body);
+            return error.InvalidProfile;
+        }
+    };
+    var out: [1024]u8 = undefined;
+    const handle: UserHandle = @splat(1);
+    try TestHandlers.expectResponse(try th.register(Profile.reject, handle, @splat(1), null, &out), "400", "Invalid profile");
+    try std.testing.expectEqual(0, try th.int("SELECT count(*) FROM profiles"));
+    try std.testing.expectEqual(0, try th.int("SELECT count(*) FROM auth_users"));
+    try TestHandlers.expectResponse(try th.register(Profile.create, handle, @splat(1), null, &out), "200", registered);
+    const session = try th.signIn(try th.int("SELECT user FROM profiles"), @splat(2));
+    try TestHandlers.expectResponse(try th.register(Profile.reject, handle, @splat(2), session, &out), "200", registered);
+    try std.testing.expectEqual(2, try th.int("SELECT count(*) FROM auth_credentials"));
+}
 
 test "a passkey joins the signed-in user named by its challenge, or creates one" {
     var th: TestHandlers = undefined;
